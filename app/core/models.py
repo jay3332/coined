@@ -198,10 +198,21 @@ class Cog(commands.Cog):
 
     def __init__(self, bot: Bot) -> None:
         self.bot: Bot = bot
+        self._user_menus: list[app_commands.ContextMenu] = []
         bot.loop.create_task(maybe_coro(self.__setup__))  # type: ignore
 
     def __setup__(self) -> Awaitable[None] | None:
         pass
+
+    def add_user_menu(self, name: str, callback: AsyncCallable[..., Any]) -> None:
+        """Adds an action to the "Apps" menu shown when right-clicking a user. Discord allows up to 5 of these."""
+        menu = app_commands.ContextMenu(name=name, callback=callback)
+        self.bot.tree.add_command(menu)
+        self._user_menus.append(menu)
+
+    async def cog_unload(self) -> None:
+        for menu in self._user_menus:
+            self.bot.tree.remove_command(menu.name, type=menu.type)
 
     @classmethod
     async def simple_setup(cls, bot: Bot) -> None:

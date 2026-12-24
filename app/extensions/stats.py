@@ -505,14 +505,7 @@ class Stats(Cog):
 
     def __init__(self, bot: Bot) -> None:
         super().__init__(bot)
-
-        self._balance_context_menu = app_commands.ContextMenu(
-            name='View Balance', callback=self._balance_context_menu_callback,
-        )
-        bot.tree.add_command(self._balance_context_menu)
-
-    async def cog_unload(self) -> None:
-        self.bot.tree.remove_command(self._balance_context_menu.name, type=self._balance_context_menu.type)
+        self.add_user_menu('View Balance', self._balance_context_menu_callback)
 
     def _generate_balance_stats(
         self, user: discord.User, data: UserRecord, color: int,

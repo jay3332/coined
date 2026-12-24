@@ -24,7 +24,7 @@ from app.database import NotificationData, WordTrapMode
 from app.util.common import converter
 from app.util.converters import CaseInsensitiveMemberConverter, NotAnInteger, NotEnough, PastMinimum, get_amount
 from app.util.structures import LockWithReason
-from app.util.views import ModalButton, UserView
+from app.util.views import ModalButton, UserView, invoke_command
 from config import Colors, Emojis
 
 if TYPE_CHECKING:
@@ -245,11 +245,13 @@ class Traps(Cog):
         self._settling: set[int] = set()
         # (guild_id, setter_id, target_id)
         self.pending_offers: set[tuple[int, int, int]] = set()
+        self.add_user_menu('Set Word Trap', self._trap_context_menu_callback)
 
     def cog_load(self) -> None:
         self.expire_traps.start()
 
-    def cog_unload(self) -> None:
+    async def cog_unload(self) -> None:
+        await super().cog_unload()
         self.expire_traps.cancel()
 
     # Trap lifecycle
@@ -607,6 +609,10 @@ class Traps(Cog):
         if word is not None:
             return await self._set_trap_publicly(ctx, user, word=word, stake=stake)
 
+        if ctx.interaction:
+            await ctx.interaction.response.send_modal(TrapModal(self, user))
+            return
+
         view = UserView(ctx.author, timeout=120)
         view.add_item(ModalButton(lambda _: TrapModal(self, user), label='Pick a word', style=discord.ButtonStyle.primary))
         return f'{TRAP_EMOJI} Setting a word trap on **{user.name}**. Pick your secret word below.', view, REPLY
@@ -651,6 +657,11 @@ class Traps(Cog):
         response = await self.start_trap(ctx.channel, ctx.author, user, word=word, stake=stake)
         # Not ctx.send, which falls back to a public message if the interaction has expired
         await ctx.interaction.followup.send(response, ephemeral=True)
+
+    @app_commands.guild_only()
+    @app_commands.allowed_installs(guilds=True, users=False)
+    async def _trap_context_menu_callback(self, interaction: TypedInteraction, user: discord.Member) -> None:
+        await invoke_command(self.trap_set, interaction, args=(), kwargs={'user': (user, None, None)})
 
     MODE_DESCRIPTIONS: Final[dict[WordTrapMode, str]] = {
         WordTrapMode.agreement: '**Agreement**: people must accept a trap before it can be set on them.',

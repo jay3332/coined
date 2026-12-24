@@ -243,8 +243,8 @@ class Bot(commands.Bot):
 
     INTENTS: Final[discord.Intents] = discord.Intents(
         messages=True,
-        # message_content=True,
-        # members=True,
+        message_content=True,
+        members=True,
         guilds=True,
     )
 

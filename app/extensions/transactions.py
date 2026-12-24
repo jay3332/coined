@@ -13,6 +13,7 @@ from discord.ext import commands
 
 from app.core import (
     BAD_ARGUMENT,
+    Bot,
     Cog,
     Command,
     Context,
@@ -63,7 +64,14 @@ from app.util.converters import (
 )
 from app.util.pagination import ActiveRow, FieldBasedFormatter, Formatter, LineBasedFormatter, Paginator
 from app.util.structures import DottedDict, LockWithReason
-from app.util.views import CommandInvocableModal, ConfirmationView, ModalButton, StaticCommandButton, UserView
+from app.util.views import (
+    AnyUser,
+    CommandInvocableModal,
+    ConfirmationView,
+    ModalButton,
+    StaticCommandButton,
+    UserView,
+)
 from config import Colors, Emojis
 
 if TYPE_CHECKING:
@@ -507,6 +515,108 @@ class SellBulkFlags(Flags):
     keep_one = store_true(name='keep-one', aliases=('ko', 'keepone', 'keep-1', 'keep1', 'k1'), short='k')
 
 
+class SellBulkModal(CommandInvocableModal):
+    DEFAULT_RARITIES = {ItemRarity.common, ItemRarity.uncommon, ItemRarity.rare}
+    DEFAULT_CATEGORIES = set(ItemType) - {
+        ItemType.crop, ItemType.collectible, ItemType.tool, ItemType.net, ItemType.crate,
+    }
+
+    def __init__(self, cmd: HybridCommand, inventory: InventoryManager) -> None:
+        super().__init__(cmd, title='Sell Items in Bulk')
+
+        rarities, categories = defaultdict(int), defaultdict(int)
+        for item, quantity in inventory.cached.items():
+            if item.sellable and quantity > 0:
+                rarities[item.rarity] += quantity
+                categories[item.type] += quantity
+
+        self.rarities = self._add_groups('Rarities', rarities, defaults=self.DEFAULT_RARITIES)
+        self.categories = self._add_groups('Categories', categories, defaults=self.DEFAULT_CATEGORIES)
+        self.keep_one = discord.ui.Checkbox()
+        self.add_item(discord.ui.Label(
+            text='Keep one of each item', description='Leaves you with one of every item you sell.',
+            component=self.keep_one,
+        ))
+
+    def _add_groups(
+        self, text: str, counts: dict[ItemRarity, int] | dict[ItemType, int], *, defaults: set[ItemRarity | ItemType],
+    ) -> list[discord.ui.CheckboxGroup]:
+        """Adds checkboxes for everything the user owns, split up as each group can only have 10 of them."""
+        chunks = list(discord.utils.as_chunks(sorted(counts, key=lambda entry: entry.value), 10))
+        groups = []
+        for i, chunk in enumerate(chunks):
+            required = len(chunks) == 1  # Otherwise, it's fine to only choose from one of the groups
+            group = discord.ui.CheckboxGroup(required=required, min_values=int(required), max_values=len(chunk))
+            for entry in chunk:
+                s = '' if counts[entry] == 1 else 's'
+                group.add_option(
+                    label=entry.name.replace('_', ' ').title(),
+                    value=entry.name,
+                    description=f'You have {counts[entry]:,} item{s}',
+                    default=entry in defaults,
+                )
+            self.add_item(discord.ui.Label(text=text if i == 0 else f'More {text}', component=group))
+            groups.append(group)
+        return groups
+
+    async def on_submit(self, interaction: TypedInteraction, /) -> None:
+        rarities = [ItemRarity[value] for group in self.rarities for value in group.values]
+        categories = [ItemType[value] for group in self.categories for value in group.values]
+        if not rarities or not categories:
+            return await interaction.response.send_message(
+                'You must choose at least one rarity and one category.', ephemeral=True,
+            )
+
+        flags = DottedDict(all_rarities=False, all_categories=False, all=False, keep_one=self.keep_one.value)
+        await self.invoke(interaction, rarities + categories, flags=flags)
+
+
+class ShareModal(CommandInvocableModal):
+    COINS = 'coins'
+    MAX_ITEMS = 24  # Selects can have 25 options, and one of them is for coins
+
+    def __init__(self, cmd: HybridCommand, user: AnyUser, inventory: InventoryManager) -> None:
+        super().__init__(cmd, title=cutoff(f'Share with {user.name}', 45, exact=True))
+        self.user = user
+
+        items = [item for item, quantity in inventory.cached.items() if quantity > 0 and item.giftable]
+        items.sort(key=lambda item: item.sell or item.price or 0, reverse=True)
+        self.entity = discord.ui.Select(options=[
+            discord.SelectOption(label='Coins', value=self.COINS, emoji=Emojis.coin, default=True),
+            *(
+                discord.SelectOption(
+                    label=item.name, value=item.key, emoji=item.emoji,
+                    description=f'You have {inventory.cached.quantity_of(item):,}',
+                )
+                for item in items[:self.MAX_ITEMS]
+            ),
+        ])
+        self.quantity = discord.ui.TextInput(placeholder='e.g. "500", "10k", "half", or "all"', max_length=20)
+
+        self.add_item(discord.ui.Label(
+            text='What do you want to share?',
+            description=(
+                f'Only your {self.MAX_ITEMS} most valuable items are shown. Use /share for the rest.'
+                if len(items) > self.MAX_ITEMS else None
+            ),
+            component=self.entity,
+        ))
+        self.add_item(discord.ui.Label(text='How many?', component=self.quantity))
+
+    async def on_submit(self, interaction: TypedInteraction, /) -> None:
+        ctx = await self.get_context(interaction)
+        key, = self.entity.values
+        try:
+            if key == self.COINS:
+                entity = await DropAmount().convert(ctx, self.quantity.value)
+            else:
+                entity = await transform_item_and_quantity(ctx, DROP, get_by_key(Items, key), self.quantity.value)
+        except commands.CommandError as exc:
+            await ctx.command.dispatch_error(ctx, exc)
+        else:
+            await self.invoke(ctx, self.user, entity=entity)
+
+
 class ActiveRepairJob(NamedTuple):
     item: Item
     start: datetime.datetime
@@ -517,6 +627,10 @@ class Transactions(Cog):
     """Commands that handle transactions between the bank or other users."""
 
     emoji = '\U0001f91d'
+
+    def __init__(self, bot: Bot) -> None:
+        super().__init__(bot)
+        self.add_user_menu('Share', self._share_context_menu_callback)
 
     def __setup__(self) -> None:
         self._fetch_active_repair_jobs_task = self.bot.loop.create_task(self._fetch_active_repair_jobs())
@@ -842,7 +956,9 @@ class Transactions(Cog):
     ) -> CommandResponse:
         """Sell items in your inventory in bulk by rarity and/or category.
 
-        By default, this command will sell all items that meet the following constraints:
+        If you don't specify anything, you will be able to choose what to sell from a list of checkboxes.
+
+        Otherwise, this command will sell all items that meet the following constraints by default:
         - the item has a rarity below epic (common, uncommon, or rare)
         - the item is not a crop, collectible, tool, net, or crate
 
@@ -850,7 +966,7 @@ class Transactions(Cog):
         constraint is the default category constraint if none is provided.
 
         When using this command via slash commands, you may only explicitly specify one single rarity and one single
-        category at a time due to Discord limitations. This is subject to change in the future.
+        category at a time due to Discord limitations. Leave out all options to choose multiple.
 
         Flags:
         - `--all-rarities`: Sell items of all rarities, overriding the rarity constraint (`-r`)
@@ -859,7 +975,7 @@ class Transactions(Cog):
         - `--keep-one`: Keep one of every item that would otherwise be sold (`-k`)
 
         Examples:
-        - `{PREFIX}sell-bulk`: Sell by default constraints
+        - `{PREFIX}sell-bulk`: Choose what to sell using checkboxes
         - `{PREFIX}sell-bulk common`: Sell only common items that are not crops, collectibles, tools, or crates
         - `{PREFIX}sell-bulk common uncommon tool`: Sell only common and uncommon tools
         - `{PREFIX}sell-bulk crop -r`: Sell all crops, regardless of rarity
@@ -872,6 +988,20 @@ class Transactions(Cog):
         if all(not quantity for quantity in inventory.cached.values()):
             return 'You don\'t have any items to sell.', REPLY
 
+        if not any(entities) and not (flags.all or flags.all_rarities or flags.all_categories or flags.keep_one):
+            ctx.command.reset_cooldown(ctx)  # Submitting the modal counts as another use
+            if not any(item.sellable and quantity > 0 for item, quantity in inventory.cached.items()):
+                return 'You don\'t have any items that can be sold.', REPLY
+
+            get_modal = lambda _: SellBulkModal(self.sell_bulk, inventory)
+            if ctx.interaction:
+                await ctx.interaction.response.send_modal(get_modal(ctx.interaction))
+                return
+
+            view = UserView(ctx.author, timeout=120)
+            view.add_item(ModalButton(get_modal, label='Choose Items', style=discord.ButtonStyle.primary))
+            return 'Choose which rarities and categories of items you want to sell.', view, REPLY
+
         if error := discord.utils.find(lambda e: isinstance(e, commands.BadArgument), entities):
             raise error
         rarities: set[ItemRarity] = set(r for r in entities if isinstance(r, ItemRarity))
@@ -882,10 +1012,8 @@ class Transactions(Cog):
         if flags.all or flags.all_categories:
             categories = set(ItemType)
 
-        rarities = rarities or {ItemRarity.common, ItemRarity.uncommon, ItemRarity.rare}
-        categories = categories or (
-            set(ItemType) - {ItemType.crop, ItemType.collectible, ItemType.tool, ItemType.net, ItemType.crate}
-        )
+        rarities = rarities or SellBulkModal.DEFAULT_RARITIES
+        categories = categories or SellBulkModal.DEFAULT_CATEGORIES
         keep = 1 if flags.keep_one else 0
 
         items = {
@@ -1179,6 +1307,11 @@ class Transactions(Cog):
         else:
             entity = await transform_item_and_quantity(ctx, DROP, item, quantity)
         await ctx.invoke(ctx.command, user, entity=entity)
+
+    async def _share_context_menu_callback(self, interaction: TypedInteraction, user: discord.User) -> None:
+        record = await self.bot.db.get_user_record(interaction.user.id)
+        inventory = await record.inventory_manager.wait()
+        await interaction.response.send_modal(ShareModal(self.share, user, inventory))
 
     @command(aliases={'giveaway'}, hybrid=True, with_app_command=False)
     @simple_cooldown(1, 30)

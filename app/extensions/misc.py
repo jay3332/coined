@@ -23,10 +23,10 @@ from app.data.settings import Setting, Settings
 from app.extensions.events import VOTE_REWARDS
 from app.util.common import converter, cutoff, get_by_key, pluralize, walk_collection
 from app.util.converters import better_bool, query_setting
-from app.util.pagination import EntryNavigableItem, LineBasedFormatter, NavigationRow, Paginator
+from app.util.pagination import LineBasedFormatter, Paginator
 from app.util.structures import Timer as PingTimer
 from app.util.types import CommandResponse, TypedInteraction
-from app.util.views import UserLayoutView, UserView
+from app.util.views import ModalButton, UserLayoutView, UserView
 from config import Colors, Emojis, default_permissions, support_server, website
 
 if TYPE_CHECKING:
@@ -65,62 +65,53 @@ class CooldownReminderMetadata(NamedTuple):
         return cls(channel_id=metadata['channel_id'], jump_url=metadata['jump_url'], timer_id=timer.id)
 
 
-class ToggleSettingButton(ui.Button['SettingsView']):
-    def __init__(self, setting: Setting, parent: SettingsContainer) -> None:
-        self.host = parent
-        self.setting = setting
-        self.value = parent.record.data.get(setting.key, False)
-        super().__init__(label='Disable' if self.value else 'Enable')
+class SettingsModal(ui.Modal, title='Settings'):
+    def __init__(self, view: SettingsView) -> None:
+        super().__init__(timeout=300)
+        self.host = view
+        self.enabled = ui.CheckboxGroup(required=False, min_values=0, max_values=len(view.settings))
+        for setting in view.settings:
+            self.enabled.add_option(
+                label=setting.name,
+                value=setting.key,
+                description=setting.description.replace('*', ''),  # Markdown isn't rendered here
+                default=view.is_enabled(setting),
+            )
+        self.add_item(ui.Label(text='Check the settings you want to enable', component=self.enabled))
 
-    async def callback(self, interaction: TypedInteraction) -> None:
-        await self.host.record.update(**{self.setting.key: not self.value})
-        await self.host.set_entries(interaction, self.host.get_page_entries())
-
-        emoji = Emojis.disabled if self.value else Emojis.enabled
-        await interaction.followup.send(
-            f'Setting **{self.setting.name}** set to {emoji} **{"Disabled" if self.value else "Enabled"}**.',
-            ephemeral=True,
-        )
-
-
-class SettingsContainer(ui.Container['SettingsView'], EntryNavigableItem[Setting]):
-    def __init__(self, ctx: Context, record: UserRecord) -> None:
-        EntryNavigableItem.__init__(self, list(walk_collection(Settings, Setting)), per_page=5)
-        ui.Container.__init__(self, accent_color=Colors.secondary)
-        self.ctx = ctx
-        self.record = record
-        self.nav = NavigationRow(self)
-
-    def update(self, entries: list[Setting]) -> None:
-        self.clear_items()
-        self.add_item(ui.TextDisplay(f'## User Settings for {self.ctx.author}'))
-        self.add_item(ui.Separator(spacing=discord.SeparatorSpacing.large))
-
-        for i, setting in enumerate(entries):
-            if i > 0:
-                self.add_item(ui.Separator(visible=False))
-            current = self.record.data.get(setting.key, False)
-            self.add_item(ui.Section(
-                f'### {Emojis.enabled if current else Emojis.disabled} {setting.name}',
-                f'-# {setting.description}',
-                accessory=ToggleSettingButton(setting, self),
-            ))
-
-        if self.max_pages > 1:
-            self.add_item(ui.Separator(spacing=discord.SeparatorSpacing.large))
-            self.add_item(self.nav)
-
-    async def set_entries(self, interaction: TypedInteraction, entries: list[Setting]) -> None:
-        self.update(entries)
-        await interaction.response.edit_message(view=self.view)
+    async def on_submit(self, interaction: TypedInteraction) -> None:
+        values = {setting.key: setting.key in self.enabled.values for setting in self.host.settings}
+        await self.host.record.update(**values)
+        self.host.update()
+        await interaction.response.edit_message(view=self.host)
 
 
 class SettingsView(UserLayoutView):
     def __init__(self, ctx: Context, record: UserRecord) -> None:
         super().__init__(ctx.author, timeout=300)
-        self.add_item(container := SettingsContainer(ctx, record))
-        container.update(container.get_page_entries())
-        self.container = container
+        self.record = record
+        self.settings: list[Setting] = list(walk_collection(Settings, Setting))
+        self.update()
+
+    def is_enabled(self, setting: Setting) -> bool:
+        return bool(self.record.data.get(setting.key, False))
+
+    def update(self) -> None:
+        self.clear_items()
+        container = ui.Container(
+            ui.TextDisplay(f'## User Settings for {self.user}'),
+            ui.Separator(spacing=discord.SeparatorSpacing.large),
+            accent_color=Colors.secondary,
+        )
+        for setting in self.settings:
+            emoji = Emojis.enabled if self.is_enabled(setting) else Emojis.disabled
+            container.add_item(ui.TextDisplay(f'### {emoji} {setting.name}\n-# {setting.description}'))
+
+        container.add_item(ui.Separator(spacing=discord.SeparatorSpacing.large))
+        container.add_item(ui.ActionRow(ModalButton(
+            lambda _: SettingsModal(self), label='Change Settings', style=discord.ButtonStyle.primary,
+        )))
+        self.add_item(container)
 
 
 class Miscellaneous(Cog):

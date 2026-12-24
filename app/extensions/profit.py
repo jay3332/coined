@@ -19,6 +19,7 @@ from discord.utils import format_dt
 
 from app.core import (
     BAD_ARGUMENT,
+    Bot,
     Cog,
     Context,
     EDIT,
@@ -53,7 +54,7 @@ from app.util.common import (
 from app.util.converters import CaseInsensitiveMemberConverter, Investment
 from app.util.pagination import NavigableItem, NavigationRow
 from app.util.structures import LockWithReason
-from app.util.views import AnyUser, StaticCommandButton, UserLayoutView, UserView
+from app.util.views import AnyUser, StaticCommandButton, UserLayoutView, UserView, invoke_command
 from config import Colors, Emojis
 
 if TYPE_CHECKING:
@@ -231,6 +232,10 @@ class Profit(Cog):
     """Commands you use to grind for profit."""
 
     emoji = '\U0001f4b0'
+
+    def __init__(self, bot: Bot) -> None:
+        super().__init__(bot)
+        self.add_user_menu('Rob', self._rob_context_menu_callback)
 
     def __setup__(self) -> None:
         self._recent_robs: dict[int, RobData] = {}
@@ -1647,6 +1652,11 @@ class Profit(Cog):
     @app_commands.allowed_installs(guilds=True, users=False)
     async def rob_app_command(self, ctx: HybridContext, victim: discord.Member) -> None:
         await ctx.invoke(ctx.command, user=victim)  # type: ignore
+
+    @app_commands.guild_only()
+    @app_commands.allowed_installs(guilds=True, users=False)
+    async def _rob_context_menu_callback(self, interaction: TypedInteraction, user: discord.Member) -> None:
+        await invoke_command(self.rob, interaction, args=(), kwargs={'user': user})
 
     @group(aliases={'q', 'qu', 'quest', 'pass', 'battlepass'}, hybrid=True, fallback='view', expand_subcommands=True)
     @simple_cooldown(2, 7)
