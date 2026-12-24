@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import contextlib
-import importlib
 import json
+import os
 from asyncio import subprocess, create_subprocess_exec
 from asyncio.subprocess import PIPE
 from io import StringIO
@@ -10,6 +10,7 @@ from typing import Any, NamedTuple, TYPE_CHECKING
 
 import discord
 import tabulate
+from discord.ext import commands
 from jishaku.codeblocks import Codeblock
 
 from app.core import Cog, Context, REPLY, group
@@ -68,15 +69,10 @@ class GitPullView(UserView):
                     response.append(extra, color=AnsiColor.gray).newline()
                     continue
 
-                try:
-                    resolved = importlib.import_module(module)
-                    importlib.reload(resolved)
-                except Exception as exc:
-                    response.append(module + ' ', color=AnsiColor.red, bold=True)
-                    response.append(str(exc), color=AnsiColor.gray).newline()
-                else:
-                    response.append(module + ' ', color=AnsiColor.green, bold=True)
-                    response.append('reloaded non-extension', color=AnsiColor.gray).newline()
+                # Reloading these would leave two versions of the same classes loaded: everything which has already
+                # imported the module keeps using the old one, and comparisons between the two (e.g. enums) fail.
+                response.append(module + ' ', color=AnsiColor.yellow, bold=True)
+                response.append('not reloaded, restart the bot to apply changes', color=AnsiColor.gray).newline()
 
         await interaction.response.send_message(response.ensure_codeblock().dynamic(self.ctx))
 
@@ -255,6 +251,25 @@ class Admin(Cog):
         await record.inventory_manager.add_item(item, quantity)
         return f'{verb} {item.get_sentence_chunk(abs(quantity))} {preposition} {user.mention}\'s inventory.', REPLY
 
+    PARTNERS_PATH = 'assets/partners.json'
+
+    @classmethod
+    def _load_partners(cls) -> list[dict[str, Any]]:
+        try:
+            with open(cls.PARTNERS_PATH) as file:
+                return json.load(file)
+        except FileNotFoundError:
+            return []
+        except json.JSONDecodeError as exc:  # Refuse to continue, since saving would erase what is in there
+            raise commands.BadArgument(f'`{cls.PARTNERS_PATH}` is malformed, fix it first: {exc}')
+
+    @classmethod
+    def _save_partners(cls, partners: list[dict[str, Any]]) -> None:
+        # Write to another file first so that nothing is lost if this fails midway
+        with open(temporary := cls.PARTNERS_PATH + '.tmp', 'w') as file:
+            json.dump(partners, file, indent=2)
+        os.replace(temporary, cls.PARTNERS_PATH)
+
     @developer.command('add-partnership', aliases={'add-partner', 'partner', 'partnership', 'ps'})
     async def dev_add_partnership(self, ctx: Context, invite: discord.Invite, adjustment: int = 0) -> CommandResponse:
         """Adds a partnership to assets/partners.json."""
@@ -264,21 +279,16 @@ class Admin(Cog):
         ):
             return 'Cancelled.', REPLY
 
-        with open('assets/partners.json', 'w+') as file:
-            try:
-                partners = json.load(file)
-            except json.JSONDecodeError:
-                partners = []
-            if any(p['id'] == invite.guild.id for p in partners):
-                return 'Partnership already exists.', REPLY
+        partners = self._load_partners()
+        if any(p['id'] == invite.guild.id for p in partners):
+            return 'Partnership already exists.', REPLY
 
-            partners.append({
-                'id': invite.guild.id,
-                'invite': invite.code,
-                'adjustment': adjustment,
-            })
-            json.dump(partners, file, indent=2)
-
+        partners.append({
+            'id': invite.guild.id,
+            'invite': invite.code,
+            'adjustment': adjustment,
+        })
+        self._save_partners(partners)
         ctx.bot._update_partner_weights(raw=partners)
         return 'Added partnership. New weights:\n' + str(partners), REPLY
 
@@ -288,14 +298,8 @@ class Admin(Cog):
         if not await ctx.confirm(f'Confirm remove partner with ID **{guild_id}**?'):
             return 'Cancelled.', REPLY
 
-        with open('assets/partners.json', 'w+') as file:
-            try:
-                partners = json.load(file)
-            except json.JSONDecodeError:
-                partners = []
-            partners = [p for p in partners if p['id'] != guild_id]
-            json.dump(partners, file, indent=2)
-
+        partners = [p for p in self._load_partners() if p['id'] != guild_id]
+        self._save_partners(partners)
         ctx.bot._update_partner_weights(raw=partners)
         return 'Removed partnership. New weights:\n' + str(partners), REPLY
 

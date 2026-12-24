@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 import random
 from collections import defaultdict
 from enum import Enum
@@ -19,6 +18,7 @@ from app.core import (
     user_max_concurrency,
 )
 from app.core.flags import Flags, flag
+from app.core.helpers import process_message
 from app.data.items import Items
 from app.data.quests import QuestTemplates
 from app.util.common import pluralize
@@ -32,6 +32,26 @@ if TYPE_CHECKING:
     from app.database import UserRecord
 
 CardT = TypeVar('CardT', bound='Card')
+
+
+class CasinoGameView(UserView):
+    """A game which has already been paid for, and pays out when it ends.
+
+    ``stop`` must be called before anything is awaited when the game ends, so that it can only end once.
+    """
+
+    busy: bool = False
+
+    async def interaction_check(self, interaction: TypedInteraction) -> bool:
+        if not await super().interaction_check(interaction):
+            return False
+
+        # Clicks made right before the game ended may still arrive afterwards
+        if self.busy or self.is_finished():
+            await interaction.response.defer()
+            return False
+
+        return True
 
 
 class ScratchCell(Enum):
@@ -57,10 +77,15 @@ class ScratchButton(discord.ui.Button['ScratchView']):
     def __init__(self, cell: ScratchCell, info: ScratchCellInfo, row: int):
         self.cell: ScratchCell = cell
         self.info: ScratchCellInfo = info
+        self.scratched: bool = False
 
         super().__init__(style=discord.ButtonStyle.secondary, row=row, label='\u200b')
 
     async def callback(self, interaction: TypedInteraction) -> None:
+        if self.scratched:
+            return await interaction.response.defer()
+
+        self.scratched = self.disabled = True
         self.view.scratches -= 1
 
         match self.cell, self.info:
@@ -80,41 +105,16 @@ class ScratchButton(discord.ui.Button['ScratchView']):
         self.view.description.append(f'{5 - self.view.scratches}. {message}')
         self.view.update_embed(self.cell)
 
-        if self.view.scratches <= 0 or self.cell is ScratchCell.lose:
-            self.view.disable_items()
-
-            if self.cell is ScratchCell.lose:
-                self.view.multiplier = 0
-                message = 'You scratched off a skull emoji.'
-            else:
-                message = 'You did not scratch off any profitable cells.'
-
-            if not self.view.multiplier:
-                self.view.embed.colour = Colors.error
-
-                self.view.embed.clear_fields()
-                self.view.embed.add_field(name='You got nothing!', value=message + f'\nYou now have {Emojis.coin} **{self.view.record.wallet:,}**.')
-                await _handle_quests(self.view.ctx, self.view.record, bet=self.view.bet)
-            else:
-                self.view.embed.clear_fields()
-                gain = self.view.bet * self.view.multiplier
-                await self.view.record.add(wallet=gain)
-                profit = gain - self.view.bet
-                await _handle_quests(self.view.ctx, self.view.record, bet=self.view.bet, profit=profit)
-
-                self.view.embed.colour = Colors.success if profit > 0 else Colors.warning
-
-                self.view.embed.add_field(
-                    name=f'You got {Emojis.coin} **{gain:,}**! ({self.view.multiplier:.0%})',
-                    value=f'Profit: {Emojis.coin} **{profit:+,}**\nYou now have {Emojis.coin} **{self.view.record.wallet:,}**.'
-                )
-
-            self.view.stop()
+        if self.cell is ScratchCell.lose:
+            self.view.multiplier = 0
+            await self.view.finish('You scratched off a skull emoji.')
+        elif self.view.scratches <= 0:
+            await self.view.finish('You did not scratch off any profitable cells.')
 
         await interaction.response.edit_message(embed=self.view.embed, view=self.view)
 
 
-class ScratchView(UserView):
+class ScratchView(CasinoGameView):
     SCRATCH_CELLS: Final[ClassVar[dict[ScratchCell, ScratchCellInfo]]] = {
         ScratchCell.empty: ScratchCellInfo(emoji=None, chance=0.5),
         ScratchCell.lose: ScratchCellInfo(emoji='\U0001f480', chance=0, max_occurences=1, style=discord.ButtonStyle.red),  # add manually
@@ -203,9 +203,39 @@ class ScratchView(UserView):
             if not isinstance(child, ScratchButton):
                 continue
 
-            if not child.disabled:
-                child.disabled = True
+            child.disabled = True
+            if not child.scratched:
                 child.emoji = child.info.emoji
+
+    async def finish(self, message: str) -> None:
+        """Ends the game and pays out what was scratched off. The message is only shown if that was nothing."""
+        self.stop()
+        self.disable_items()
+        self.embed.clear_fields()
+
+        if not self.multiplier:
+            self.embed.colour = Colors.error
+            self.embed.add_field(
+                name='You got nothing!',
+                value=message + f'\nYou now have {Emojis.coin} **{self.record.wallet:,}**.',
+            )
+            await _handle_quests(self.ctx, self.record, bet=self.bet)
+            return
+
+        gain = round(self.bet * self.multiplier)
+        profit = gain - self.bet
+        await self.record.add(wallet=gain)
+        await _handle_quests(self.ctx, self.record, bet=self.bet, profit=profit)
+
+        self.embed.colour = Colors.success if profit > 0 else Colors.warning
+        self.embed.add_field(
+            name=f'You got {Emojis.coin} **{gain:,}**! ({self.multiplier:.0%})',
+            value=f'Profit: {Emojis.coin} **{profit:+,}**\nYou now have {Emojis.coin} **{self.record.wallet:,}**.'
+        )
+
+    async def finish_timeout(self) -> None:
+        self.embed.description = '\n'.join((*self.description, 'You ran out of time!'))
+        await self.finish('You did not scratch off any profitable cells in time.')
 
 
 class CardSuit(Enum):
@@ -332,19 +362,18 @@ class BlackjackCard(Card):
     def value(self) -> int:
         return self.rank.rank_value
 
-    def get_favorable_value(self, current: int) -> int:
-        """In blackjack, aces can be either 1 or 11 depending on the current total."""
-        if self.rank is CardRank.ace:
-            return 1 if current + 11 > 21 else 11
-        return self.value
-
 
 class BlackjackHand(NamedTuple):
     cards: list[BlackjackCard]
 
     @property
     def total(self) -> int:
-        return functools.reduce(lambda total, card: total + card.get_favorable_value(total), self.cards, 0)
+        """In blackjack, aces can be either 1 or 11 depending on the rest of the hand."""
+        total = sum(card.value for card in self.cards)
+        # Counting more than one ace as 11 would always go over 21
+        if total + 10 <= 21 and any(card.rank is CardRank.ace for card in self.cards):
+            total += 10
+        return total
 
     @property
     def natural(self) -> bool:
@@ -364,8 +393,8 @@ class BlackjackHand(NamedTuple):
         return ' '.join(f'`{card.display}`' if i == 0 else '`?`' for i, card in enumerate(self.cards))
 
 
-class Blackjack(UserView):
-    """Implements a game of Blackjack."""
+class Blackjack(CasinoGameView):
+    """Implements a game of Blackjack. The bet should already be taken from the player."""
 
     def __init__(self, ctx: Context, *, bet: int, record: UserRecord) -> None:
         super().__init__(ctx.author, timeout=60)
@@ -385,7 +414,7 @@ class Blackjack(UserView):
         self.dealer: BlackjackHand = BlackjackHand(self.deck.draw_many(2))
         self.doubled_down: bool = False
 
-        if record.wallet < bet * 2:
+        if record.wallet < bet:
             self.double_down.disabled = True
 
     def make_embed(self) -> discord.Embed:
@@ -409,7 +438,6 @@ class Blackjack(UserView):
         self.stop()
         embed = self.make_embed()
         embed.colour = Colors.error
-        await self.record.add(wallet=-self.bet)
         await _handle_quests(self.ctx, self.record, bet=self.bet)
 
         embed.add_field(
@@ -432,7 +460,7 @@ class Blackjack(UserView):
         adjustment, adjusted_text = Casino.adjust_multiplier(self.record, modification=0.6)
         multiplier += adjustment
         profit = round(self.bet * multiplier)
-        await self.record.add(wallet=profit)
+        await self.record.add(wallet=self.bet + profit)
         await _handle_quests(self.ctx, self.record, bet=self.bet, profit=profit)
 
         embed = self.make_embed()
@@ -454,6 +482,7 @@ class Blackjack(UserView):
 
     async def handle_tie(self, message: str) -> discord.Embed:
         self.stop()
+        await self.record.add(wallet=self.bet)
         embed = self.make_embed()
         embed.colour = Colors.warning
         embed.add_field(
@@ -507,6 +536,17 @@ class Blackjack(UserView):
 
     @discord.ui.button(label='Double Down', style=discord.ButtonStyle.primary)
     async def double_down(self, interaction: TypedInteraction, button: discord.ui.Button) -> None:
+        # Nothing else may be played while the extra bet is being taken
+        self.busy = True
+        try:
+            await self.record.add(wallet=-self.bet)
+        finally:
+            self.busy = False
+
+        if self.is_finished():  # Timed out in the meantime
+            await self.record.add(wallet=self.bet)
+            return await interaction.response.defer()
+
         self.bet *= 2
         self.doubled_down = True
         button.disabled = True
@@ -589,13 +629,18 @@ SLOTS_DOUBLE_MULTIPLIERS: Final[dict[SlotsCell, int | float]] = {
 class MinesGemButton(discord.ui.Button['MinesView']):
     def __init__(self, *, row: int) -> None:
         super().__init__(label='\u200b', row=row)
+        self.revealed: bool = False
 
     def reveal(self) -> None:
+        self.revealed = True
         self.style = discord.ButtonStyle.success
         self.label = '\U0001f48e'  # Gem
         self.disabled = True
 
     async def callback(self, interaction: TypedInteraction) -> None:
+        if self.revealed:
+            return await interaction.response.defer()
+
         self.view.gems += 1
         self.reveal()
         self.view.cash_out.disabled = False
@@ -619,6 +664,7 @@ class MinesSkullButton(discord.ui.Button['MinesView']):
 
     async def callback(self, interaction: TypedInteraction) -> None:
         self.view.lost = True
+        self.view.stop()
         self.view.reveal_all()
 
         embed = self.view.base_embed
@@ -629,12 +675,11 @@ class MinesSkullButton(discord.ui.Button['MinesView']):
         ))
         embed.colour = Colors.error
 
-        await interaction.response.edit_message(embed=embed, view=self.view)
         await _handle_quests(self.view.ctx, self.view.record, bet=self.view.bet)
-        self.view.stop()
+        await interaction.response.edit_message(embed=embed, view=self.view)
 
 
-class MinesView(UserView):
+class MinesView(CasinoGameView):
     """Implements a game of mines and gems."""
 
     HOUSE_EDGE = 0.02
@@ -668,6 +713,11 @@ class MinesView(UserView):
 
     @discord.ui.button(label='Cash Out', emoji='\U0001f4b8', style=discord.ButtonStyle.primary)
     async def cash_out(self, interaction: TypedInteraction, _button: discord.ui.Button['MinesView']) -> None:
+        embed = await self.handle_cash_out()
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    async def handle_cash_out(self) -> discord.Embed:
+        self.stop()
         self.reveal_all()
 
         if self.lost:
@@ -683,9 +733,24 @@ class MinesView(UserView):
         embed = self.base_embed.add_field(name='Profit', value=expansion, inline=False)
         embed.description = ''
         embed.colour = Colors.success
-        await interaction.response.edit_message(embed=embed, view=self)
-        self.stop()
+        return embed
 
+    async def handle_timeout(self) -> discord.Embed:
+        if self.gems:
+            embed = await self.handle_cash_out()
+            embed.description = 'You ran out of time, so your gems were cashed out.'
+            return embed
+
+        self.reveal_all()
+        embed = self.base_embed
+        embed.description = ''
+        embed.colour = Colors.error
+        embed.add_field(name='You ran out of time!', inline=False, value=(
+            f'You did not collect any gems and lost {Emojis.coin} **{self.bet:,}**.\n'
+            f'{Emojis.Expansion.single} You now have {Emojis.coin} **{self.record.wallet:,}**.'
+        ))
+        await _handle_quests(self.ctx, self.record, bet=self.bet)
+        return embed
 
     _GAME_INSTRUCTIONS = (
         'Click on cells to collect gems. If you hit a mine (denoted with a \U0001f480), you will lose your bet.'
@@ -760,6 +825,24 @@ async def _handle_quests(ctx: Context, record: UserRecord, *, bet: int, profit: 
                 await quest.add_progress(profit, connection=connection)
 
 
+async def _send_game(
+    ctx: Context, record: UserRecord, bet: int, *payload: Any, view: CasinoGameView | None = None,
+) -> None:
+    """Sends the first message of a game which was already paid for, giving the bet back if that fails.
+
+    This can't be done around a ``yield``, since commands aren't told about messages which failed to send.
+    """
+    try:
+        await process_message(ctx, (*payload, view, REPLY))
+    except BaseException:
+        if view is not None:
+            if view.is_finished():
+                raise
+            view.stop()
+        await record.add(wallet=bet)
+        raise
+
+
 class Casino(Cog):
     """Gamble off all of your coins at the casino!"""
 
@@ -794,8 +877,9 @@ class Casino(Cog):
     async def roll(self, ctx: Context, *, bet: CasinoBet()) -> Any:
         """You and I each will roll a pair of dice. The one with the higher sum wins!"""
         record = await ctx.db.get_user_record(ctx.author.id)
+        await record.add(wallet=-bet)
 
-        yield f'{Emojis.loading} Rolling...', REPLY
+        await _send_game(ctx, record, bet, f'{Emojis.loading} Rolling...')
         await asyncio.sleep(random.uniform(2, 4))
 
         async with ctx.db.acquire() as conn:
@@ -818,7 +902,7 @@ class Casino(Cog):
             multiplier += adjustment
 
             profit = round(bet * multiplier)
-            await record.add(wallet=profit)
+            await record.add(wallet=bet + profit)
             await _handle_quests(ctx, record, bet=bet, profit=profit)
 
             embed.colour = Colors.success
@@ -830,12 +914,13 @@ class Casino(Cog):
             """))
 
         elif their_sum == my_sum:
+            await record.add(wallet=bet)
+
             embed.colour = Colors.warning
             embed.set_author(name='Tie!', icon_url=ctx.author.display_avatar)
             embed.add_field(name='**We tied!**', value='You get absolutely nothing, try again next time.', inline=False)
 
         else:
-            await record.add(wallet=-bet)
             await _handle_quests(ctx, record, bet=bet)
 
             embed.colour = Colors.error
@@ -864,7 +949,7 @@ class Casino(Cog):
         embed = discord.Embed(color=Colors.warning, timestamp=ctx.now)
         embed.set_author(name=f'{ctx.author.display_name}\'s Slot Machine', icon_url=ctx.author.display_avatar)
         embed.description = f'# **\xbb** {" ".join(random.sample(SLOTS_SPINNING_EMOJIS, k=3))} **\xab**'
-        yield embed, REPLY
+        await _send_game(ctx, record, bet, embed)
 
         slots = [first, second, third] = random.choices(list(SlotsCell), k=3)
         if first is second is third:
@@ -922,8 +1007,10 @@ class Casino(Cog):
         await record.add(wallet=-bet)
 
         view = ScratchView(ctx, bet)
-        yield view.embed, view, REPLY
-        await view.wait()
+        await _send_game(ctx, record, bet, view.embed, view=view)
+        if await view.wait():
+            await view.finish_timeout()
+            yield view.embed, view, EDIT
 
     @command(aliases={'bj', '21'}, hybrid=True)
     @app_commands.describe(
@@ -935,6 +1022,7 @@ class Casino(Cog):
     async def blackjack(self, ctx: Context, *, bet: CasinoBet(500)) -> Any:
         """Bet your coins in a game of Blackjack."""
         record = await ctx.db.get_user_record(ctx.author.id)
+        await record.add(wallet=-bet)
 
         game = Blackjack(ctx, bet=bet, record=record)
         # Check for blackjack
@@ -948,8 +1036,9 @@ class Casino(Cog):
             yield await game.handle_lose('Dealer got blackjack!'), REPLY
             return
 
-        yield game.make_embed(), game, REPLY
-        await game.wait()
+        await _send_game(ctx, record, bet, game.make_embed(), view=game)
+        if await game.wait():
+            yield await game.handle_lose('You ran out of time!'), {'view': None}, EDIT
 
     @command(aliases={'skulls', 'mn'}, hybrid=True, with_app_command=False)
     @simple_cooldown(1, 25)
@@ -983,8 +1072,9 @@ class Casino(Cog):
         await record.add(wallet=-bet)
 
         game = MinesView(ctx, record, bet=bet, size=flags.size, mines=flags.mines)
-        yield game.base_embed, game, REPLY
-        await game.wait()
+        await _send_game(ctx, record, bet, game.base_embed, view=game)
+        if await game.wait():
+            yield await game.handle_timeout(), game, EDIT
 
     @mines.define_app_command()
     @app_commands.describe(
@@ -1017,17 +1107,25 @@ class Casino(Cog):
         else:
             s, b = buy_in // 100, buy_in // 50
 
+        if b > buy_in:
+            yield 'The big blind can\'t be more than the buy-in.', BAD_ARGUMENT
+            return
+
         record = await ctx.db.get_user_record(ctx.author.id)
         await record.add(wallet=-buy_in)
         game = Poker(ctx, buy_in=buy_in, small_blind=s, big_blind=b)
-        yield game.pregame_embed, game, REPLY
+        try:
+            game.message = await process_message(ctx, (game.pregame_embed, game, REPLY))
+        except Exception:
+            await game.close()  # refunds the buy-in
+            raise
         await game.wait()
 
     @poker.define_app_command()
     @app_commands.describe(
         buy_in='The amount of coins the players should start with. Must be between 500 and 500,000.',
-        small_blind='The amount of coins the small blind should be. Must be between 10 and 5,000',
-        big_blind='The amount of coins the big blind should be. Must be between 20 and 10,000',
+        small_blind='The amount of coins the small blind should be. Must be between 5 and 5,000',
+        big_blind='The amount of coins the big blind should be. Must be between 10 and 10,000',
     )
     async def poker_app_command(
         self,

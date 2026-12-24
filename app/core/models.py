@@ -119,6 +119,12 @@ class Context(TypedContext):
         try:
             await message.edit(content=content, **kwargs)
         except (AttributeError, discord.NotFound):
+            # Editing calls these attachments, while sending calls them files
+            if (attachments := kwargs.pop('attachments', None)) is not None:
+                kwargs['files'] = files = [file for file in attachments if isinstance(file, discord.File)]
+                for file in files:
+                    file.reset(seek=True)
+
             if not message or message.channel == self.channel:
                 return await self.send(content, **kwargs)
 
@@ -232,14 +238,18 @@ class PermissionSpec(NamedTuple):
         if ctx.bot.bypass_checks and self._is_owner(ctx.bot, ctx.author):
             return True
 
-        if not ctx.guild or ctx.interaction:
+        if not ctx.guild:
             return True
 
-        other = ctx.channel.permissions_for(ctx.author)
+        # Discord sends the user's resolved permissions with interactions, which also works where the bot isn't a member
+        other = ctx.interaction.permissions if ctx.interaction else ctx.channel.permissions_for(ctx.author)
         missing = [perm for perm, value in other if perm in self.user and not value]
 
         if missing and not other.administrator:
             raise commands.MissingPermissions(missing)
+
+        if ctx.interaction:  # Responding to interactions does not require any permissions
+            return True
 
         other = ctx.channel.permissions_for(ctx.me)
         missing = [perm for perm, value in other if perm in self.bot and not value]
@@ -603,9 +613,10 @@ class _AppCommandOverride(discord.app_commands.Command):
         command.cog = self.binding
         bot.dispatch('command', ctx)
         value = None
-        callback_completed = False
+        prepared = callback_completed = False
         try:
             await command.prepare(ctx)
+            prepared = True
             # This lies and just always passes a Context instead of an Interaction.
             value = await self._do_call(ctx, ctx.kwargs)  # type: ignore
             callback_completed = True
@@ -625,7 +636,9 @@ class _AppCommandOverride(discord.app_commands.Command):
         except CommandError as e:
             await command.dispatch_error(ctx, e)
         finally:
-            if command._max_concurrency is not None:
+            # If this wasn't prepared, then either we never acquired a slot or it was already released.
+            # Releasing it again would free the slot of another invocation which is still running.
+            if prepared and command._max_concurrency is not None:
                 await command._max_concurrency.release(ctx.message)
 
             if callback_completed:

@@ -11,6 +11,7 @@ from datetime import timedelta
 from enum import Enum
 from math import ceil
 from io import BytesIO
+from logging import getLogger
 from typing import ClassVar, Literal, NamedTuple, TypeAlias, Self
 
 import ormsgpack
@@ -36,6 +37,8 @@ from app.util.common import (
 from app.util.types import TypedInteraction
 from app.util.views import UserLayoutView
 from config import Colors, Emojis
+
+log = getLogger(__name__)
 
 RGB: TypeAlias = tuple[int, int, int]
 
@@ -281,7 +284,11 @@ class TargetActionRow(ui.ActionRow['DiggingView']):
     async def dig(self, itx: TypedInteraction, _button: ui.Button) -> None:
         session = self.view.session
         cell = session.target_cell
+        if not session.can_dig_target:  # the button could be outdated, e.g. when it is clicked quickly
+            self.view.container.update()
+            return await itx.response.edit_message(view=self.view)
 
+        # All of these changes have to be made before waiting for anything, because the user can surface in the meantime
         tool = session.pickaxe if cell.item and cell.item.type is ItemType.ore else session.shovel
         hp_dealt = min(
             (tool.metadata.strength if tool else 1) * session.hp_multiplier,
@@ -290,10 +297,11 @@ class TargetActionRow(ui.ActionRow['DiggingView']):
         cell.hp -= hp_dealt
         session.stamina -= 1
 
-        if quest := session.quests.get_active_quest(QuestTemplates.dig_hp):
-            await quest.add_progress(int(hp_dealt))
+        if random.random() < 0.7:
+            session.xp_earned += random.randint(2, 4)
+            session.bank_space_earned += random.randint(1, 3)
 
-        if session.target_cell.hp <= 0:
+        if dug := cell.hp <= 0:
             if session.target is DiggingSession.Target.down:
                 session.move()
                 while session.target_cell is None:
@@ -301,15 +309,14 @@ class TargetActionRow(ui.ActionRow['DiggingView']):
             else:
                 session.collect_target()
             self.view.container.update()
-            attachments = [await self.view.generate_image()]
         else:
             self.view.container.update_header()
             self.view.container.update_target_info()
-            attachments = MISSING
 
-        if random.random() < 0.7:
-            self.view.session.xp_earned += random.randint(2, 4)
-            self.view.session.bank_space_earned += random.randint(1, 3)
+        if quest := session.quests.get_active_quest(QuestTemplates.dig_hp):
+            await quest.add_progress(int(hp_dealt))
+
+        attachments = [await self.view.generate_image()] if dug else MISSING
         await itx.response.edit_message(view=self.view, attachments=attachments)
 
 
@@ -517,6 +524,7 @@ class DiggingActionRow(ui.ActionRow['DiggingView']):
     def __init__(self) -> None:
         super().__init__()
         self._message: Message | None = None
+        self.railgun_busy: bool = False
 
     @property
     def session(self) -> DiggingSession:
@@ -532,25 +540,48 @@ class DiggingActionRow(ui.ActionRow['DiggingView']):
                 return
         self._message = await itx.followup.send(**kwargs, ephemeral=True, wait=True)
 
-    async def base_surface(self) -> dict:
+    async def base_surface(self) -> dict | None:
+        """Ends the session and gives everything collected to the user. Returns ``None`` if it has already ended."""
+        if self.session.surfaced:
+            return None
+
+        self.session.surfaced = True
+        try:
+            await self._give_collected()
+        except BaseException:
+            self.session.surfaced = False  # Nothing was given, so allow trying again
+            raise
+
         self.view.stop()
         self.view.remove_item(self)
         self.view.container.update()
-
-        depth = self.session.y + 1
         self.session.position = (self.session.x, -1)
 
-        async with self.session.ctx.db.acquire() as conn:
-            if depth > self.session.record.deepest_dig:
-                await self.session.record.update(deepest_dig=depth, connection=conn)
+        if self.session.collected_coins or self.session.collected_items:
+            self.view.container.accent_colour = Colors.success
+
+        return dict(view=self.view, attachments=[await self.view.generate_image()])
+
+    async def _give_collected(self) -> None:
+        depth = self.session.y + 1
+        record = self.session.record
+
+        async with self.session.ctx.db.transaction(record) as conn:
+            kwargs = {
+                item.key: quantity for item, quantity in self.session.collected_items.items()
+            }
+            collected_coins = await record.add_coins(
+                self.session.collected_coins, ctx=self.session.ctx, connection=conn,
+            )
+            await self.session.inventory.add_bulk(**kwargs, connection=conn)
+
+            if depth > record.deepest_dig:
+                await record.update(deepest_dig=depth, connection=conn)
 
             if quest := self.session.quests.get_active_quest(QuestTemplates.dig_to_depth):
                 if depth > quest.progress:
                     await quest.set_progress(depth, connection=conn)
 
-            kwargs = {
-                item.key: quantity for item, quantity in self.session.collected_items.items()
-            }
             if quest := self.session.quests.get_active_quest(QuestTemplates.dig_coins):
                 await quest.add_progress(self.session.collected_coins, connection=conn)
             if quest := self.session.quests.get_active_quest(QuestTemplates.dig_items):  # non-dirt
@@ -576,15 +607,7 @@ class DiggingActionRow(ui.ActionRow['DiggingView']):
             if quest := self.session.quests.get_active_quest(QuestTemplates.dig_stamina):
                 await quest.add_progress(self.session.max_stamina - self.session.stamina, connection=conn)
 
-            self.session.collected_coins = await self.session.record.add_coins(
-                self.session.collected_coins, ctx=self.session.ctx, connection=conn,
-            )
-            await self.session.inventory.add_bulk(**kwargs, connection=conn)
-
-        if self.session.collected_coins or self.session.collected_items:
-            self.view.container.accent_colour = Colors.success
-
-        return dict(view=self.view, attachments=[await self.view.generate_image()])
+        self.session.collected_coins = collected_coins
 
     @ui.button(label='Surface', style=ButtonStyle.secondary, emoji='\u23eb')
     async def surface(self, itx: TypedInteraction, _btn):
@@ -602,8 +625,16 @@ class DiggingActionRow(ui.ActionRow['DiggingView']):
         ):
             return
 
-        meth = itx.message.edit if itx.response.is_done() else itx.response.edit_message
-        await meth(**await self.base_surface())
+        if (kwargs := await self.base_surface()) is None:
+            return await self.view.send_ended(itx)
+
+        if itx.response.is_done():
+            try:
+                await itx.message.edit(**kwargs)
+            except HTTPException:  # The message could be gone by now, but we can still show what was earned
+                pass
+        else:
+            await itx.response.edit_message(**kwargs)
 
         display = self.session.collected_display
         embed = Embed(timestamp=utcnow(), color=Colors.success)
@@ -620,10 +651,18 @@ class DiggingActionRow(ui.ActionRow['DiggingView']):
     async def railgun(self, itx: TypedInteraction, _btn: ui.Button):
         if self.session.inventory.cached.quantity_of(Items.railgun) < 1:
             return await itx.response.send_message('Cooked', ephemeral=True)
-        if self.session.record.railgun_expiry and utcnow() < self.session.record.railgun_expiry:
+        if self.railgun_busy or self.session.record.railgun_expiry and utcnow() < self.session.record.railgun_expiry:
             return await itx.response.send_message('Cooldown active', ephemeral=True)
 
-        await self.session.record.update(railgun_cooldown_expires_at=utcnow() + timedelta(hours=1))
+        self.railgun_busy = True
+        try:
+            await self.session.record.update(railgun_cooldown_expires_at=utcnow() + timedelta(hours=1))
+            if self.session.surfaced:
+                await self.session.record.update(railgun_cooldown_expires_at=None)
+                return await self.view.send_ended(itx)
+        finally:
+            self.railgun_busy = False
+
         added_coins, added_items = self.session.cascading_dig(30)  # TODO: upgradable railgun
         display = self.session.get_collected_display(coins=added_coins, items=added_items)
         display += f'\n-# You can use this again {format_dt(self.session.record.railgun_expiry, "R")}'
@@ -644,6 +683,10 @@ class DiggingActionRow(ui.ActionRow['DiggingView']):
             return await itx.response.send_message('You have no dynamite left!', ephemeral=True)
 
         await inventory.add_item(Items.dynamite, -1)
+        if self.session.surfaced:  # The session ended while we were taking the dynamite, so give it back
+            await inventory.add_item(Items.dynamite, 1)
+            return await self.view.send_ended(itx)
+
         total_hp, added_coins, added_items = self.session.surrounding_dig(10)  # TODO: upgradable dynamite
 
         display = self.session.get_collected_display(coins=added_coins, items=added_items)
@@ -727,8 +770,30 @@ class DiggingView(UserLayoutView):
         """Generates the digging session image."""
         return await self.session.generate_image(active=not self.is_finished(), draw_hp=draw_hp)
 
+    @staticmethod
+    async def send_ended(itx: TypedInteraction) -> None:
+        send = itx.followup.send if itx.response.is_done() else itx.response.send_message
+        await send('This digging session has already ended.', ephemeral=True)
+
+    async def interaction_check(self, itx: TypedInteraction) -> bool:
+        if not await super().interaction_check(itx):
+            return False
+        if self.session.surfaced:
+            await self.send_ended(itx)
+            return False
+        return True
+
     async def on_timeout(self) -> None:
-        await self.ctx.maybe_edit(**await self.action_row.base_surface())
+        if (kwargs := await self.action_row.base_surface()) is None:
+            return
+
+        if not self.ctx.interaction:
+            await self.ctx.maybe_edit(**kwargs)
+            return
+        try:
+            await self.ctx.interaction.edit_original_response(**kwargs)
+        except HTTPException:  # Interactions can only be edited for 15 minutes
+            pass
 
 
 class DiggingSession:
@@ -781,6 +846,7 @@ class DiggingSession:
 
         self.xp_earned: int = 0
         self.bank_space_earned: int = 0
+        self.surfaced: bool = False  # whether the user has already received (or is receiving) what they collected
 
     async def fetch_bytes(self, url: str) -> BytesIO:
         async with self.ctx.bot.session.get(url) as response:
@@ -837,9 +903,20 @@ class DiggingSession:
         await self.prepare_static_assets()
         self.grid: list[list[Cell | None]] = [self.generate_row(y) for y in self.y_range if y >= 0]
 
+    async def fetch_avatar(self) -> Image.Image:
+        """Fetches the user's avatar. Cached avatars might not exist anymore, so this falls back to the default one."""
+        size = self.OVERLAY_WIDTH, self.OVERLAY_WIDTH
+        for avatar in (self.ctx.author.display_avatar, self.ctx.author.default_avatar):
+            try:
+                fp = await self.fetch_bytes(avatar.with_size(64).with_format('png').url)
+                return await self.open_sized(fp, size)
+            except Exception as exc:
+                log.warning(f'Could not fetch avatar of user {self.ctx.author.id}: {exc!r}')
+
+        return Image.new('RGBA', size)
+
     async def prepare_static_assets(self) -> None:
-        fp = await self.fetch_bytes(self.ctx.author.display_avatar.with_size(64).with_format('png').url)
-        self.avatar_image: Image.Image = await self.open_sized(fp, (self.OVERLAY_WIDTH, self.OVERLAY_WIDTH))
+        self.avatar_image: Image.Image = await self.fetch_avatar()
 
         mask = self.AVATAR_MASK.copy()
         for x in range(self.OVERLAY_WIDTH):
@@ -909,6 +986,18 @@ class DiggingSession:
     def target_cell(self) -> Cell | None:
         x, y = self.target_xy
         return self.grid[y][x]
+
+    @property
+    def can_dig_target(self) -> bool:
+        """Whether the user is able to dig the target cell with what they have right now."""
+        cell = self.target_cell
+        if cell is None or self.stamina <= 0:
+            return False
+        if cell.item is None:
+            return True
+        if cell.item.type is ItemType.ore and self.pickaxe is None:
+            return False
+        return self.backpack_occupied + cell.item.volume <= self.backpack.capacity
 
     @property
     def x(self) -> int:

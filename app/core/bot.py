@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import gzip
 import json
 import math
 import os
 import re
 import sys
-from asyncio import subprocess
+from asyncio import subprocess, to_thread
 from collections import defaultdict, deque
 from datetime import datetime, time
 from io import BytesIO
+from logging import getLogger
 from typing import Any, ClassVar, Final, TYPE_CHECKING
 
 import discord
@@ -37,6 +39,8 @@ if TYPE_CHECKING:
     from discord.abc import Snowflake
 
     AppCommandStore: TypeAlias = dict[str, app_commands.AppCommand]
+
+log = getLogger(__name__)
 
 jishaku.Flags.HIDE = True
 jishaku.Flags.NO_UNDERSCORE = True
@@ -431,6 +435,20 @@ class Bot(commands.Bot):
     @tasks.loop(time=EVERY_TWO_HOURS)
     async def backup(self) -> None:
         await self.wait_until_ready()
+        # Any error raised in a task loop stops the loop, which would silently disable all future backups
+        try:
+            await self._backup()
+        except Exception as exc:
+            log.exception('Failed to back up the database')
+            try:
+                await self.get_partial_messageable(backups_channel).send(
+                    f'ERROR backing up {discord.utils.format_dt(discord.utils.utcnow())} on {sys.platform} <@{owner}>: '
+                    f'`{type(exc).__name__}: {str(exc)[:500]}`\nThe next backup will still be attempted.',
+                )
+            except discord.HTTPException:
+                pass
+
+    async def _backup(self) -> None:
         channel = self.get_partial_messageable(backups_channel)
         command = [
             'pg_dump',
@@ -451,7 +469,8 @@ class Bot(commands.Bot):
         if stdout:
             await channel.send(
                 f'Backup {discord.utils.format_dt(discord.utils.utcnow())} on {sys.platform}',
-                file=discord.File(BytesIO(stdout), filename='backup.sql'),
+                # Compressed so that it takes much longer to reach Discord's upload limit
+                file=discord.File(BytesIO(await to_thread(gzip.compress, stdout)), filename='backup.sql.gz'),
             )
         if stderr:
             await channel.send(

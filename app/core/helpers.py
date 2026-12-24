@@ -55,6 +55,11 @@ CURRENCY_COGS: Final[frozenset[str]] = frozenset({
 })
 
 
+def _is_blocked(error: discord.HTTPException) -> bool:
+    """Whether the response was blocked by the server, either by permissions or by AutoMod."""
+    return isinstance(error, discord.Forbidden) or error.code in (200000, 200001)
+
+
 async def _into_interaction_response(interaction: TypedInteraction, kwargs: dict[str, Any]) -> None:
     kwargs.pop('reference', None)
 
@@ -70,6 +75,11 @@ async def _into_interaction_response(interaction: TypedInteraction, kwargs: dict
                 await interaction.response.edit_message(**kwargs)
         except discord.NotFound:
             pass
+        except discord.HTTPException as exc:
+            if not _is_blocked(exc):
+                raise
+            # The user should at least know what happened, even if nobody else can see it
+            kwargs['ephemeral'] = True
         else:
             return
 
@@ -577,9 +587,9 @@ def database_cooldown(per: float, /) -> Callable[[callable], callable]:
 
         if cooldown is False:
             expires = discord.utils.utcnow() + timedelta(seconds=per)
-            await manager.set_cooldown(ctx.command, expires=expires)
-
-            return True
+            if await manager.set_cooldown(ctx.command, expires=expires):
+                return True
+            cooldown = manager.get_cooldown(ctx.command) or per
 
         raise commands.CommandOnCooldown(commands.Cooldown(1, per), cooldown, commands.BucketType.user)
 

@@ -4,7 +4,7 @@ import asyncio
 import datetime
 import random
 from copy import deepcopy
-from typing import Annotated
+from typing import Annotated, Any, TYPE_CHECKING
 
 import discord
 from discord import app_commands
@@ -28,9 +28,13 @@ from app.util.common import (
     walk_collection,
 )
 from app.util.pagination import ActiveItem, Formatter, Paginator
+from app.util.structures import TemporaryAttribute
 from app.util.types import CommandResponse, TypedInteraction
 from app.util.views import FollowUpButton, StaticCommandButton, invoke_command
 from config import Colors, Emojis
+
+if TYPE_CHECKING:
+    from app.database import UserRecord
 
 
 def query_job(query: str) -> Job:
@@ -114,6 +118,20 @@ class JobsCog(Cog, name='Jobs'):
         mention = ctx.bot.tree.get_app_command('work list').mention
         return mention, view
 
+    @staticmethod
+    async def _claim_cooldown(ctx: Context, record: UserRecord, expiry: datetime.datetime) -> bool:
+        """Starts the work cooldown. Returns ``False`` if it was already started, for example by another command."""
+        query = """
+                UPDATE users SET job_cooldown_expires_at = $2
+                WHERE user_id = $1 AND (job_cooldown_expires_at IS NULL OR job_cooldown_expires_at <= $3)
+                RETURNING job_cooldown_expires_at
+                """
+        row = await ctx.db.fetchrow(query, record.user_id, expiry, ctx.now)
+        if row is None:
+            return False
+        record.data.update(row)
+        return True
+
     @group(
         aliases={'wo', 'job', 'jobs', 'j', 'occupation', 'jo'},
         hybrid=True, fallback='start', expand_subcommands=True,
@@ -159,8 +177,9 @@ class JobsCog(Cog, name='Jobs'):
             f'You will get {minigame.multiplier - 1:.0%} more coins.'
         ) if minigame.multiplier > 1 else ''
 
-        salary = round(record.job.salary * minigame.multiplier)
-        difference = salary - record.job.salary
+        base_salary = record.job.salary  # this could change after this shift
+        salary = round(base_salary * minigame.multiplier)
+        difference = salary - base_salary
         if difference > 0:
             breakdown.append(f'+{minigame.multiplier - 1:.1%} Minigame Multiplier: {Emojis.coin} **+{difference:,.0f}**')
 
@@ -169,25 +188,53 @@ class JobsCog(Cog, name='Jobs'):
             'To work, complete the minigame below'
         )
 
-        await ctx.reply(f'{Emojis.loading} Working as {info.chunk}...')
-        shortcuts = await Profit._get_command_shortcuts(ctx, record)
-
-        await asyncio.sleep(random.uniform(2.0, 4.0))
         expiry = ctx.now + info.cooldown
+        if not await self._claim_cooldown(ctx, record, expiry):
+            return 'You are already working or recently worked your shift.', ERROR
+
+        sent = False
+
+        async def maybe_edit(*args: Any, **kwargs: Any) -> discord.Message | None:
+            nonlocal sent
+            result = await Context.maybe_edit(ctx, *args, **kwargs)
+            sent = True
+            return result
+
+        failure = message = None
         try:
-            message = await minigame.callback(ctx, embed, info)
+            await ctx.reply(f'{Emojis.loading} Working as {info.chunk}...')
+            shortcuts = await Profit._get_command_shortcuts(ctx, record)
+
+            await asyncio.sleep(random.uniform(2.0, 4.0))
+            # All minigames are sent using maybe_edit, so this is how we know if the user was able to play
+            with TemporaryAttribute(ctx, 'maybe_edit', maybe_edit):
+                message = await minigame.callback(ctx, embed, info)
         except MinigameFailure as exc:
-            async with ctx.db.acquire() as conn:
+            failure = str(exc)
+        except BaseException:
+            # Don't give the cooldown back for later errors, or else users could cause them in order to avoid failing
+            if not sent:
+                await record.update(job_cooldown_expires_at=None)
+            raise
+
+        quests = await record.quest_manager.wait()
+        pets = await record.pet_manager.wait()
+        await record.inventory_manager.wait()
+
+        if record.job is None or record.job.key != info.key:
+            return f'You don\'t work as {info.chunk} anymore, so you weren\'t paid for this shift.', shortcuts, REPLY
+
+        if failure is not None:
+            async with ctx.db.transaction(record) as conn:
                 await record.add(job_fails=1, connection=conn)
                 await record.update(job_cooldown_expires_at=expiry, connection=conn)
                 await record.add_random_exp(8, 15, ctx=ctx, connection=conn)
-            return str(exc), shortcuts, REPLY
+            return failure, shortcuts, REPLY
 
         message = message or ctx._message
         raise_amount = 0 if (record.job.hours + 1) % 5 else info.base_salary // 10
-        quests = await record.quest_manager.wait()
 
-        async with ctx.db.acquire() as conn:
+        async with ctx.db.transaction(record) as conn:
             await record.add(job_hours=1, work_experience=1, job_salary=raise_amount, connection=conn)
             await record.update(job_cooldown_expires_at=expiry, connection=conn)
             await record.add_random_exp(12, 20, ctx=ctx, connection=conn)
@@ -201,7 +248,6 @@ class JobsCog(Cog, name='Jobs'):
             if quest := quests.get_active_quest(QuestTemplates.work_successes):
                 await quest.add_progress(1, connection=conn)
 
-            pets = await record.pet_manager.wait()
             if duck := pets.get_active_pet(Pets.duck):
                 multiplier = 0.02 + duck.level * 0.005
                 if extra := round(salary * multiplier):
@@ -228,20 +274,23 @@ class JobsCog(Cog, name='Jobs'):
         ))
         view.add_item(FollowUpButton(
             f'### {ctx.author.mention}\'s Profit Breakdown from working\n'
-            f'{Emojis.coin} **+{record.job.salary:,}** (base salary)\n{expansion_list(breakdown)}',
+            f'{Emojis.coin} **+{base_salary:,}** (base salary)\n{expansion_list(breakdown)}',
             label='View Breakdown', style=discord.ButtonStyle.primary, emoji='\N{MONEY BAG}',
         ))
         for child in shortcuts.children:
             view.add_item(child)
 
-        if ctx.interaction and ctx.interaction.is_user_integration():
-            method = ctx.interaction.followup.send
-        else:
-            method = message.reply
-        await method(
+        kwargs = dict(
             content=f'{info.emoji} **SUCCESS!** You work as {info.chunk} and earn {Emojis.coin} **{profit:,}**{item_text}!' + raise_text,
             view=view,
         )
+        if ctx.interaction:
+            await ctx.interaction.followup.send(**kwargs)
+            return
+        try:
+            await message.reply(**kwargs)
+        except discord.HTTPException:  # The message we're replying to could've been deleted
+            await ctx.send(**kwargs)
 
     @work.command('view', aliases={'v', 'me'}, hybrid=True)
     async def job_view(self, ctx: Context) -> CommandResponse:

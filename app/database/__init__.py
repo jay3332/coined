@@ -7,13 +7,27 @@ import random
 import secrets
 from abc import ABC, abstractmethod
 from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 from string import ascii_letters
-from typing import Any, Awaitable, Callable, Generator, Iterable, Literal, NamedTuple, Protocol, overload, TYPE_CHECKING
+from typing import (
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Generator,
+    Iterable,
+    Literal,
+    NamedTuple,
+    Protocol,
+    overload,
+    TYPE_CHECKING,
+)
 
 import asyncpg
 import discord.utils
+from discord.ext.commands import BadArgument
 from discord.utils import cached_property, format_dt
 
 from app.data.abilities import Ability, Abilities
@@ -54,6 +68,22 @@ __all__ = (
     'Database',
     'Migrator',
 )
+
+
+class InsufficientFunds(BadArgument):
+    """Raised when an operation would take more coins than the user has."""
+
+    def __init__(self) -> None:
+        super().__init__('There aren\'t enough coins left to do that anymore.')
+
+
+class InsufficientItems(BadArgument):
+    """Raised when an operation would take more items than the user has."""
+
+    def __init__(self, item: Item | str) -> None:
+        if isinstance(item, str):
+            item = get_by_key(Items, item)
+        super().__init__(f'There aren\'t enough {item.get_display_name(bold=True, plural=True)} left to do that anymore.')
 
 
 class _Database:
@@ -121,6 +151,24 @@ class Database(_Database):
         #  since there aren't that many records to fetch.
         #  if we ever have to scale, we can remove the following line.
         bot.loop.create_task(self.register_all_records())
+
+    @asynccontextmanager
+    async def transaction(self, *records: UserRecord) -> AsyncIterator[asyncpg.Connection]:
+        """Runs all queries made with the yielded connection as one: if anything fails, then nothing is saved.
+
+        All records which are modified should be passed, so that their cache can be restored on failure.
+
+        Everything which modifies the same users has to use the yielded connection, or else it will wait forever for
+        this transaction to finish. For the same reason, never wait on Discord or a user in here.
+        """
+        async with self.acquire() as conn:
+            try:
+                async with conn.transaction():
+                    yield conn
+            except BaseException:
+                for record in records:
+                    await record.reload(connection=conn)
+                raise
 
     async def register_all_records(self) -> None:
         await self.__connect_task
@@ -225,10 +273,12 @@ class InventoryManager:
         await self._task
         return self
 
-    async def fetch_items(self) -> None:
+    async def fetch_items(self, *, connection: asyncpg.Connection | None = None) -> None:
         query = 'SELECT * FROM items WHERE user_id = $1'
-        records = await self._record.db.fetch(query, self._record.user_id)
+        records = await (connection or self._record.db).fetch(query, self._record.user_id)
 
+        self.cached.clear()
+        self.damage.clear()
         for record in records:
             self.cached[item := record['item']] = record['count']
 
@@ -237,15 +287,25 @@ class InventoryManager:
                 self.damage[item] = damage
 
     async def add_item(self, item: Item | str, amount: int = 1, *, connection: asyncpg.Connection | None = None) -> None:
+        """Adds an amount of an item. If the amount is negative, this fails if the user does not have enough of it."""
         await self.wait()
 
-        query = """
-                INSERT INTO items (user_id, item, count) VALUES ($1, $2, $3)
-                ON CONFLICT (user_id, item) DO UPDATE SET count = items.count + $3 
-                RETURNING items.count
-                """
+        if amount < 0:
+            query = """
+                    UPDATE items SET count = count + $3
+                    WHERE user_id = $1 AND item = $2 AND count + $3 >= 0
+                    RETURNING count
+                    """
+        else:
+            query = """
+                    INSERT INTO items (user_id, item, count) VALUES ($1, $2, $3)
+                    ON CONFLICT (user_id, item) DO UPDATE SET count = items.count + $3
+                    RETURNING items.count
+                    """
 
         row = await (connection or self._record.db).fetchrow(query, self._record.user_id, str(item), amount)
+        if row is None:
+            raise InsufficientItems(item)
         self.cached[item] = row['count']
 
     async def _base_update(
@@ -278,7 +338,13 @@ class InventoryManager:
                 INSERT INTO items (user_id, item, count) VALUES ($1, $2, $3)
                 ON CONFLICT (user_id, item) DO UPDATE SET count = items.count + $3
                 """
-        await self._base_update(query, connection=connection, transform=lambda p, v: p + v, **items)
+        for item, amount in items.items():
+            if amount < 0:
+                await self.add_item(item, amount, connection=connection)
+
+        items = {item: amount for item, amount in items.items() if amount > 0}
+        if items:
+            await self._base_update(query, connection=connection, transform=lambda p, v: p + v, **items)
 
     async def deal_damage(self, item: Item | str, damage: int, *, connection: asyncpg.Connection | None = None) -> tuple[int, bool]:
         """Deals damage to the item, removing it and resetting damage if it breaks."""
@@ -292,7 +358,7 @@ class InventoryManager:
 
         if broken := damage <= 0:
             damage = item.durability
-            quantity -= 1
+            quantity = max(quantity - 1, 0)  # it could have been sold while it was being used
 
         query = "UPDATE items SET damage = $3, count = $4 WHERE user_id = $1 AND item = $2"
         await (connection or self._record.db).execute(query, self._record.user_id, str(item), damage, quantity)
@@ -318,6 +384,7 @@ class InventoryManager:
         query = 'DELETE FROM items WHERE user_id = $1'
         await (connection or self._record.db).execute(query, self._record.user_id)
         self.cached.clear()
+        self.damage.clear()
 
 
 class RobFailReason(IntEnum):
@@ -832,21 +899,29 @@ class CooldownManager:
             record['command']: CooldownInfo.from_record(record) for record in records
         }
 
-    async def set_cooldown(self, command: Command, expires: datetime.datetime) -> None:
+    async def set_cooldown(self, command: Command, expires: datetime.datetime) -> bool:
+        """Starts a cooldown. Returns ``False`` if it is already active, e.g. if the command was used twice at once."""
         await self.wait()
 
         query = """
                 INSERT INTO cooldowns (user_id, command, expires, previous_expiry) VALUES ($1, $2, $3, $4)
                 ON CONFLICT (user_id, command) DO UPDATE SET expires = $3, previous_expiry = $4
+                WHERE cooldowns.expires <= $5
                 RETURNING *
                 """
 
         key = command.qualified_name
         previous = self.cached[key].expires if key in self.cached else None
 
-        new = await self._record.db.fetchrow(query, self._record.user_id, key, expires, previous)
+        db = self._record.db
+        new = await db.fetchrow(query, self._record.user_id, key, expires, previous, discord.utils.utcnow())
+        if not new:
+            query = 'SELECT * FROM cooldowns WHERE user_id = $1 AND command = $2'
+            self.cached[key] = CooldownInfo.from_record(await db.fetchrow(query, self._record.user_id, key))
+            return False
 
         self.cached[key] = CooldownInfo.from_record(new)
+        return True
 
 
 class CropInfo(NamedTuple):
@@ -1132,7 +1207,7 @@ class PetRecord:
         return self.manager._record.db
 
     async def update_with(self, query: str, *, connection: asyncpg.Connection | None = None, **kwargs: Any) -> None:
-        record = await (self.db or connection).fetchrow(query, self.user_id, self.pet.key, *kwargs.values())
+        record = await (connection or self.db).fetchrow(query, self.user_id, self.pet.key, *kwargs.values())
         self.__dict__.update(**self._transform_record(record))
 
     async def update(self, *, connection: asyncpg.Connection | None = None, **kwargs: Any) -> None:
@@ -1241,7 +1316,7 @@ class AbilityRecord:
         return cls(manager=manager, ability=get_by_key(Abilities, record['ability']), **cls._transform_record(record))
 
     async def update_with(self, query: str, *, connection: asyncpg.Connection | None = None, **kwargs: Any) -> None:
-        record = await (self.db or connection).fetchrow(query, self.user_id, self.ability.key, *kwargs.values())
+        record = await (connection or self.db).fetchrow(query, self.user_id, self.ability.key, *kwargs.values())
         self.__dict__.update(**self._transform_record(record))
 
     async def update(self, *, connection: asyncpg.Connection | None = None, **kwargs: Any) -> None:
@@ -1561,7 +1636,9 @@ class QuestRecord:
     async def delete(self, *, connection: asyncpg.Connection | None = None) -> None:
         """Deletes the quest from the database."""
         query = 'DELETE FROM quests WHERE id = $1 AND user_id = $2'
-        await (connection or self.manager.record.db).execute(query, self.id, self.manager.record.user_id)
+        result = await (connection or self.manager.record.db).execute(query, self.id, self.manager.record.user_id)
+        if result == 'DELETE 0':
+            raise BadArgument('This quest does not exist anymore.')
         self.manager.cached.remove(self)
 
 
@@ -1653,11 +1730,16 @@ class QuestManager:
         self.cached.appendleft(record)
         return record
 
-    def get_quest_for_slot(self, slot: QuestSlot, /) -> QuestRecord | CompletedQuest | ExpiredQuest:
-        """Returns the quest for the specified slot, or a datetime specifying when this quest should regenerate."""
+    def get_quest_for_slot(self, slot: QuestSlot, /) -> QuestRecord | CompletedQuest | ExpiredQuest | None:
+        """Returns the quest for the specified slot, or a datetime specifying when this quest should regenerate.
+
+        Returns ``None`` if this slot has no quest at all, in which case one should be generated.
+        """
         if record := self.get_active_quest_for_slot(slot):
             return record
         if slot is QuestSlot.vote:
+            if self.record.last_dbl_vote is None:
+                return None
             return CompletedQuest(slot, self.record.last_dbl_vote + datetime.timedelta(hours=12))
         if slot in (QuestSlot.daily_1, QuestSlot.daily_2):
             if record := self.get_most_recent_quest_for_slot(slot):
@@ -1665,12 +1747,12 @@ class QuestManager:
                     return ExpiredQuest(slot, record.expires_at, next_utc_midnight())
                 if record.is_completed:
                     return CompletedQuest(slot, next_utc_midnight())
-        raise NotImplementedError
+        return None
 
     async def refresh_daily_quest(self, slot: QuestSlot) -> QuestRecord | CompletedQuest | ExpiredQuest:
         """Similar to ``get_quest_for_slot`` but refreshes the quest if past expiry."""
         record = self.get_quest_for_slot(slot)
-        if isinstance(record, QuestRecord) and record.is_expired:
+        if record is None or isinstance(record, QuestRecord) and record.is_expired:
             return await self.generate_quest(slot)
 
         if isinstance(record, CompletedQuest) and discord.utils.utcnow() > record.refreshes_at:
@@ -1685,7 +1767,7 @@ class QuestManager:
             await self.load_quests()
 
         vote = self.get_quest_for_slot(QuestSlot.vote)
-        if (
+        if vote is None or (
             isinstance(vote, CompletedQuest)
             and discord.utils.utcnow() > self.record.last_dbl_vote + datetime.timedelta(hours=12)
         ):
@@ -1737,7 +1819,7 @@ class QuestManager:
                     expiry = None
                     break
 
-        rerolls = self._pending_rerolls.get(slot, 0)
+        rerolls = self._pending_rerolls.pop(slot, 0)
         record = await self._register_quest(quest, expires_at=expiry, reroll_number=rerolls)
         await template.setup(quest)
         return record
@@ -1748,6 +1830,9 @@ class QuestManager:
             await self.get_or_create_active_quest_for_slot(type)
 
     async def wait(self) -> Self:
+        # Don't let a single failure prevent the user from using most commands until the bot restarts
+        if self._task.done() and (self._task.cancelled() or self._task.exception()):
+            self._task = self.record.db.bot.loop.create_task(self.fetch())
         await self._task
         return self
 
@@ -1864,6 +1949,13 @@ class UserRecord(BaseRecord):
         await self.pet_manager.wait()  # required for multipliers
         return self
 
+    async def reload(self, *, connection: asyncpg.Connection) -> None:
+        """Replaces cached coins and items with what is actually stored in the database."""
+        self.data.update(await connection.fetchrow('SELECT * FROM users WHERE user_id = $1', self.user_id))
+        if self.__inventory_manager is not None:
+            await self.__inventory_manager.wait()
+            await self.__inventory_manager.fetch_items(connection=connection)
+
     async def fetch_history(self, connection: asyncpg.Connection) -> None:
         self.__history_fetched = True
         self.history = [
@@ -1906,6 +1998,8 @@ class UserRecord(BaseRecord):
                 ),
             )
             await self.update_history(connection=actual_conn)
+        except asyncpg.CheckViolationError as exc:
+            raise InsufficientFunds from exc
         finally:
             if connection is None:
                 await self.db.release(actual_conn)

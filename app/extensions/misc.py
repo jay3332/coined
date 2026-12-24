@@ -9,7 +9,7 @@ from collections import defaultdict
 from typing import Any, NamedTuple, TYPE_CHECKING
 
 import discord
-from aiohttp import ClientTimeout
+from aiohttp import ClientError, ClientTimeout
 from discord import app_commands, ui
 from discord.app_commands import Choice
 from discord.ext import commands
@@ -256,7 +256,7 @@ class Miscellaneous(Cog):
 
         view = ui.View()
         view.add_item(ui.Button(label='Invite me to your server!', url=link))
-        view.add_item(ui.Button(label='Join our offical Discord server!', url=support_server))
+        view.add_item(ui.Button(label='Join our official Discord server!', url=support_server))
         view.add_item(ui.Button(label='Visit our website!', url=website))
         view.add_item(ui.Button(
             label='Vote for Coined to earn free crates!', url=f'https://top.gg/bot/{ctx.bot.user.id}',
@@ -278,7 +278,7 @@ class Miscellaneous(Cog):
                 data = await response.json()
                 is_weekend = data['is_weekend']
         # if the API is down, calculate weekend by definition in top.gg docs (Friday-Sunday UTC)
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, ClientError, ValueError, KeyError):
             is_weekend = ctx.now.weekday() in (4, 5, 6)
 
         item = Items.epic_crate if is_weekend else Items.voting_crate
@@ -427,6 +427,7 @@ class Miscellaneous(Cog):
     MENTION_REGEX: re.Pattern[str] = re.compile(r'<@!?\d+>')
 
     @settings.group(aliases=('pf', 'prefixes', 'pref'), hybrid=True, fallback='list')
+    @commands.guild_only()
     async def prefix(self, ctx: Context) -> CommandResponse:
         """View your server's prefixes for traditional prefix commands."""
         record = await self.bot.db.get_guild_record(ctx.guild.id)
@@ -451,6 +452,7 @@ class Miscellaneous(Cog):
         aliases=('create', '+', 'append', 'new', 'update'), user_permissions=('manage_guild',),
         hybrid=True, with_app_command=False,
     )
+    @commands.guild_only()
     async def prefix_add(self, ctx: Context, *prefixes: str) -> CommandResponse:
         """Add a prefix to your server's prefixes.
 
@@ -497,6 +499,7 @@ class Miscellaneous(Cog):
         user_permissions=('manage_guild',),
         hybrid=True, with_app_command=False,
     )
+    @commands.guild_only()
     async def prefix_remove(self, ctx: Context, *prefixes: str) -> CommandResponse:
         """Remove a prefix from your server's prefixes.
 
@@ -534,6 +537,8 @@ class Miscellaneous(Cog):
 
     @prefix_remove.autocomplete('prefix')
     async def prefix_remove_autocomplete(self, itx: TypedInteraction, current: str) -> list[app_commands.Choice]:
+        if not itx.guild_id:
+            return []
         record = await self.bot.db.get_guild_record(itx.guild_id)
         return [
             app_commands.Choice(name=cutoff(prefix, 50), value=prefix)
@@ -541,6 +546,7 @@ class Miscellaneous(Cog):
         ]
 
     @prefix.command('clear', alias='wipe', user_permissions=('manage_guild',), hybrid=True)
+    @commands.guild_only()
     async def prefix_clear(self, ctx: Context) -> CommandResponse:
         """Clear all of your server's prefixes."""
         record = await self.bot.db.get_guild_record(ctx.guild.id)
@@ -566,6 +572,7 @@ class Miscellaneous(Cog):
         user_permissions=('manage_guild',),
         hybrid=True, with_app_command=False,
     )
+    @commands.guild_only()
     async def prefix_overwrite(self, ctx: Context, *prefixes: str) -> CommandResponse:
         """Removes your server's previous prefixes and replaces them with the specified ones.
 

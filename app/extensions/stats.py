@@ -555,10 +555,10 @@ class Stats(Cog):
 
     @balance.define_app_command()
     @app_commands.describe(user='The user to view the balance of.')
-    async def balance_app_command(self, ctx: HybridContext, user: discord.Member = None) -> None:
+    async def balance_app_command(self, ctx: HybridContext, user: discord.User = None) -> None:
         await ctx.invoke(ctx.command, user=user)  # type: ignore
 
-    async def _balance_context_menu_callback(self, interaction: TypedInteraction, user: discord.Member) -> None:
+    async def _balance_context_menu_callback(self, interaction: TypedInteraction, user: discord.User) -> None:
         await invoke_command(self.balance, interaction, args=(), kwargs={'user': user})
 
     @command(aliases={'lvl', 'lv', 'l', 'xp', 'exp'}, hybrid=True, with_app_command=False)
@@ -600,7 +600,7 @@ class Stats(Cog):
 
     @level.define_app_command()
     @app_commands.describe(user='The user to view the level of.')
-    async def level_app_command(self, ctx: HybridContext, user: discord.Member = None) -> None:
+    async def level_app_command(self, ctx: HybridContext, user: discord.User = None) -> None:
         await ctx.invoke(ctx.command, user=user)  # type: ignore
 
     @staticmethod
@@ -647,7 +647,7 @@ class Stats(Cog):
 
     @multiplier.define_app_command()
     @app_commands.describe(user='The user to view the multipliers of.')
-    async def multiplier_app_command(self, ctx: HybridContext, user: discord.Member = None) -> None:
+    async def multiplier_app_command(self, ctx: HybridContext, user: discord.User = None) -> None:
         await ctx.invoke(ctx.command, user=user)  # type: ignore
 
     @command(aliases={"rich", "lb", "top", "richest", "wealthiest"}, hybrid=True, with_app_command=False)
@@ -685,7 +685,7 @@ class Stats(Cog):
         records = sorted(
             (
                 (record, ctx.guild and ctx.guild.get_member(record.user_id) or ctx.bot.get_user(record.user_id))
-                for record in population if getattr(record, sort_by) > 0
+                for record in population if record.data and getattr(record, sort_by) > 0
             ),
             key=lambda r: getattr(r[0], sort_by),
             reverse=True,
@@ -744,7 +744,7 @@ class Stats(Cog):
 
     @inventory.define_app_command()
     @app_commands.describe(user='The user to view the inventory of.')
-    async def inventory_app_command(self, ctx: HybridContext, user: discord.Member = None):
+    async def inventory_app_command(self, ctx: HybridContext, user: discord.User = None):
         await ctx.invoke(ctx.command, user=user)  # type: ignore
 
     @command(aliases={"itembook", "uniqueitems", "discovered", "ib"}, hybrid=True, with_app_command=False)

@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any, Awaitable, Callable, Protocol, TypeAlias, TYPE_CHECKING
 
 import discord
+from discord.ext import commands
 
 from app.util.structures import TemporaryAttribute
 
@@ -49,6 +50,16 @@ async def _user_view_interaction_check(view: AnyUserView, interaction: TypedInte
     return True
 
 
+async def _user_view_on_error(interaction: TypedInteraction, error: Exception) -> bool:
+    """Tells the user about errors which are meant for them. Returns whether the error was handled."""
+    if not isinstance(error, commands.BadArgument):
+        return False
+
+    send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+    await send(str(error), ephemeral=True)
+    return True
+
+
 class UserView(discord.ui.View):
     def __init__(self, user: AnyUser, *, timeout: float = None) -> None:
         self.user: AnyUser = user
@@ -57,6 +68,10 @@ class UserView(discord.ui.View):
 
     async def interaction_check(self, interaction: TypedInteraction) -> bool:
         return await _user_view_interaction_check(self, interaction)
+
+    async def on_error(self, interaction: TypedInteraction, error: Exception, item: discord.ui.Item, /) -> None:
+        if not await _user_view_on_error(interaction, error):
+            await super().on_error(interaction, error, item)
 
 
 class UserLayoutView(discord.ui.LayoutView):
@@ -67,6 +82,10 @@ class UserLayoutView(discord.ui.LayoutView):
 
     async def interaction_check(self, interaction: TypedInteraction) -> bool:
         return await _user_view_interaction_check(self, interaction)
+
+    async def on_error(self, interaction: TypedInteraction, error: Exception, item: discord.ui.Item, /) -> None:
+        if not await _user_view_on_error(interaction, error):
+            await super().on_error(interaction, error, item)
 
 
 class ConfirmationButton(discord.ui.Button['ConfirmationView']):
@@ -138,8 +157,11 @@ async def invoke_command(
     kwargs: Any,
 ) -> None:
     cog = command.cog
-    command = command.copy()
+    original, command = command, command.copy()
     command.cog = cog
+    # Copying a command also copies its limits, so these have to be shared or else they won't apply
+    command._buckets = original._buckets
+    command._max_concurrency = original._max_concurrency
     ctx = await interaction_context(command, source) if isinstance(source, discord.Interaction) else source
     ctx.args = [ctx.cog, ctx, *args]
     ctx.kwargs = kwargs
