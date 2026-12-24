@@ -638,7 +638,7 @@ class BiomesContainer(ui.Container['BiomesView']):
             if biome_record := self.digging.biomes.get(biome):
                 if state := biome_record.state:
                     base = f'Session Active (started {format_dt(biome_record.last_session_start, "R")})\n'
-                    expansion.append(f'{state.shovel.emoji} Current Depth: {state.depth:,} meter{"s" if state.depth != 1 else ""}')
+                    expansion.append(f'{(state.shovel or Items.shovel).emoji} Current Depth: {state.depth:,} meter{"s" if state.depth != 1 else ""}')
 
                     backpack_pbar = progress_bar(state.backpack_occupied / state.backpack.capacity)
                     expansion.append(
