@@ -22,7 +22,7 @@ from app.core.helpers import process_message
 from app.data.items import Items
 from app.data.quests import QuestTemplates
 from app.util.common import pluralize
-from app.util.converters import CasinoBet
+from app.util.converters import CashOutMultiplier, CasinoBet
 from app.util.structures import DottedDict
 from app.util.types import CommandResponse, TypedInteraction
 from app.util.views import FollowUpButton, UserView
@@ -1142,6 +1142,32 @@ class Casino(Cog):
         big_blind = await CasinoBet(10, 10000)().convert(ctx, big_blind) if big_blind else None
         flags: Any = DottedDict(small_blind=small_blind, big_blind=big_blind)
         await ctx.invoke(ctx.command, buy_in=buy_in, flags=flags)
+
+    @command(aliases={'cr', 'rocket'}, hybrid=True)
+    @app_commands.describe(
+        bet='The amount of coins to bet. Must be between 200 and 500,000. Use "max" to bet as many coins as possible.',
+        auto='Automatically cash out at this multiplier, such as "2x". Must be between 1.01x and 100x.',
+    )
+    @simple_cooldown(1, 25)
+    @max_concurrency(1, BucketType.channel)
+    async def crash(self, ctx: Context, bet: CasinoBet(), auto: CashOutMultiplier = None) -> None:
+        """Watch the multiplier rise and cash out before it crashes! Anyone in the channel can join."""
+        from app.features.crash import CrashView
+
+        record = await ctx.db.get_user_record(ctx.author.id)
+        await record.add(wallet=-bet)
+
+        game = CrashView(ctx, record, bet=bet, auto=auto)
+        try:
+            game.message = await process_message(ctx, (game.build_embed(), game, REPLY))
+            if game.message is None:  # responses to interactions don't return the message
+                game.message = await ctx.interaction.original_response()
+        except BaseException:
+            game.stop()
+            game.start_event.set()  # nobody can join anymore
+            await record.add(wallet=bet)
+            raise
+        await game.run()
 
 
 setup = Casino.simple_setup

@@ -496,11 +496,35 @@ async def DropAmount(ctx: Context, arg: str) -> int:
         raise BadArgument("very funny, division by zero.")
 
 
+class CashOutMultiplier(Converter):
+    """A multiplier to automatically cash out at, such as "2x" or "1.5"."""
+
+    MINIMUM = 1.01
+    MAXIMUM = 100.0
+
+    async def convert(self, ctx: Context, argument: str) -> float:
+        return self.parse(argument)
+
+    @classmethod
+    def parse(cls, argument: str) -> float:
+        try:
+            multiplier = round(float(argument.lower().strip().removesuffix('x')), 2)
+        except ValueError:
+            raise BadArgument('The multiplier to cash out at must be a number, such as `2x`.')
+
+        if not cls.MINIMUM <= multiplier <= cls.MAXIMUM:  # also catches nan
+            raise BadArgument(f'You can only cash out between **{cls.MINIMUM}x** and **{cls.MAXIMUM:.0f}x**.')
+        return multiplier
+
+
 def CasinoBet(minimum: int = 200, maximum: int = 500000) -> Type[Converter | int]:
     class Wrapper(Converter, int):
         async def convert(self, ctx: Context, argument: str):
             record = await ctx.db.get_user_record(ctx.author.id)
+            return self.parse(record, argument, command=ctx.command.qualified_name)
 
+        @staticmethod
+        def parse(record: UserRecord, argument: str, *, command: str) -> int:
             try:
                 return get_amount(record.wallet, minimum, maximum, argument)
             except ZeroQuantity:
@@ -513,7 +537,7 @@ def CasinoBet(minimum: int = 200, maximum: int = 500000) -> Type[Converter | int
                 )
             except PastMinimum:
                 raise BadArgument(
-                    f"The minimum bet for `{ctx.command.qualified_name}` is {Emojis.coin} **{minimum:,}**.",
+                    f"The minimum bet for `{command}` is {Emojis.coin} **{minimum:,}**.",
                 )
             except ZeroDivisionError:
                 raise BadArgument("very funny, division by zero.")
