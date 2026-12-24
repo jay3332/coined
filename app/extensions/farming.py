@@ -4,7 +4,7 @@ import random
 from datetime import timedelta
 from string import ascii_letters
 from textwrap import dedent
-from typing import ClassVar, Final, TYPE_CHECKING, Type, Union
+from typing import TYPE_CHECKING, Type, Union
 
 import discord
 from discord import app_commands
@@ -24,11 +24,11 @@ from app.core import (
 )
 from app.data.items import Item, ItemType, Items
 from app.data.quests import QuestTemplates
-from app.database import CropInfo, CropManager, UserRecord
+from app.database import CropInfo
+from app.features.farming import FarmView, get_land_buy_price
 from app.util.common import cutoff, humanize_duration, image_url_from_emoji, query_collection_many
 from app.util.converters import query_crop
 from app.util.types import CommandResponse, TypedInteraction
-from app.util.views import StaticCommandButton, UserView
 from config import Colors, Emojis
 
 if TYPE_CHECKING:
@@ -65,154 +65,6 @@ def parse_coordinate(argument: str) -> tuple[int, int]:
         raise BadArgument(f"{argument!r} is not a valid coordinate. Try something such as `A1`, `D3`, or `BD13`.")
 
 
-class LandView(UserView):
-    _placeholder = discord.ui.button(label='\u200b', style=discord.ButtonStyle.secondary, disabled=True)
-
-    LAND_EMOJI: Final[ClassVar[str]] = '<:l:1379665442792280105>'
-    LAND_LOCKED_EMOJI: Final[ClassVar[str]] = '<:l:1379665444339843075>'
-    REGIONAL_INDICATOR_OFFSET: Final[ClassVar[int]] = 127397
-    NUMERIC_INDICATOR_SUFFIX: Final[ClassVar[str]] = '\ufe0f\u20e3'
-
-    def __init__(self, ctx: Context, record: UserRecord):
-        super().__init__(ctx.author)
-
-        self.record: UserRecord = record
-        self.boundary_x: int = 0
-        self.boundary_y: int = 0
-
-        self.embed: discord.Embed = discord.Embed(color=Colors.primary, timestamp=ctx.now)
-        self.embed.set_author(name=f'{ctx.author.name}\'s Farm', icon_url=ctx.author.display_avatar)
-        self.embed.set_footer(text='Use the arrow buttons below to move around!')
-
-        self.embed.add_field(name='Information', value=f'Use `{ctx.prefix}land buy <coordinate>` to buy a patch of land.')
-
-        self.message: str
-        self.update()
-
-        self.add_item(StaticCommandButton(
-            label='Harvest All',
-            style=discord.ButtonStyle.green,
-            emoji='\U0001f33e',
-            row=2,
-            command=ctx.bot.get_command('harvest'),  # ensure bound
-        ))
-
-    @property
-    def crop_manager(self) -> CropManager:
-        return self.record.crop_manager
-
-    def update_buttons(self) -> None:
-        self.left.disabled = self.boundary_x <= 0
-        self.right.disabled = self.boundary_x >= 56
-        self.up.disabled = self.boundary_y <= 0
-        self.down.disabled = self.boundary_y >= 56
-
-    @classmethod
-    def _regional_indicator(cls, c: str) -> str:
-        return chr(ord(c) + cls.REGIONAL_INDICATOR_OFFSET) + '\u200b'
-
-    def update_embed(self) -> None:
-        # Calculate heading
-        top, bottom = Emojis.space, Emojis.space
-        no_top = True
-        for i in range(self.boundary_x, self.boundary_x + 8):
-            letters = CropInfo.get_letters(i)
-            if len(letters) == 2:
-                top += self._regional_indicator(letters[0])
-                bottom += self._regional_indicator(letters[1])
-                no_top = False
-                continue
-
-            top += Emojis.space
-            bottom += self._regional_indicator(letters)
-        lines = [bottom] if no_top else [top, bottom]
-
-        if pad := len(str(self.boundary_y + 8)) > 1:
-            for i, line in enumerate(lines):
-                lines[i] = Emojis.space + line
-
-        for y in range(self.boundary_y, self.boundary_y + 8):
-            _ = lambda val: str(val) + self.NUMERIC_INDICATOR_SUFFIX
-            match pad, tuple(str(y + 1)):
-                case True, (left, right):
-                    chunks = [f'{_(left)}{_(right)}']
-                case True, (single,):
-                    chunks = [f'{Emojis.space}{_(single)}']
-                case False, (single,):
-                    chunks = [_(single)]
-                case _:
-                    chunks = []
-
-            for x in range(self.boundary_x, self.boundary_x + 8):
-                crop = self.crop_manager.get_crop_info(x, y)
-
-                if crop is None:
-                    chunks.append(self.LAND_LOCKED_EMOJI)
-                    continue
-
-                if crop.crop is None:
-                    chunks.append(self.LAND_EMOJI)
-                    continue
-
-                chunks.append(crop.crop.emoji)
-
-            lines.append(''.join(chunks))
-
-        self.message = '\n'.join(lines)
-
-    def update(self) -> None:
-        self.update_embed()
-        self.update_buttons()
-
-    @_placeholder
-    async def left_placeholder(self, _b, _i):
-        pass
-
-    @discord.ui.button(emoji='\u2b06', style=discord.ButtonStyle.primary)
-    async def up(self, interaction: TypedInteraction, _) -> None:
-        if self.boundary_y <= 0:
-            await interaction.response.send_message('Cannot go any further', ephemeral=True)
-
-        self.boundary_y -= 8
-        self.update()
-
-        await interaction.response.edit_message(content=self.message, view=self)
-
-    @_placeholder
-    async def right_placeholder(self, _b, _i):
-        pass
-
-    @discord.ui.button(emoji='\u2b05', style=discord.ButtonStyle.primary, row=1)
-    async def left(self, interaction: TypedInteraction, _) -> None:
-        if self.boundary_x <= 0:
-            await interaction.response.send_message('Cannot go any further', ephemeral=True)
-
-        self.boundary_x -= 8
-        self.update()
-
-        await interaction.response.edit_message(content=self.message, view=self)
-
-    @discord.ui.button(emoji='\u2b07', style=discord.ButtonStyle.primary, row=1)
-    async def down(self, interaction: TypedInteraction, _) -> None:
-        if self.boundary_y >= 56:
-            await interaction.response.send_message('Cannot go any further', ephemeral=True)
-
-        self.boundary_y += 8
-        self.update()
-
-        await interaction.response.edit_message(content=self.message, view=self)
-
-    @discord.ui.button(emoji='\u27a1', style=discord.ButtonStyle.primary, row=1)
-    async def right(self, interaction: TypedInteraction, _) -> None:
-        if self.boundary_x >= 56:
-            await interaction.response.send_message('Cannot go any further', ephemeral=True)
-
-        self.boundary_x += 8
-        self.update()
-
-        await interaction.response.edit_message(content=self.message, view=self)
-
-
 class Farming(Cog):
     """Commands that assist with the farming and crop system of the bot."""
 
@@ -233,12 +85,8 @@ class Farming(Cog):
         record = await ctx.db.get_user_record(ctx.author.id)
         await record.crop_manager.wait()
 
-        view = LandView(ctx, record)
-        return view.message, view.embed, view, REPLY
-
-    @staticmethod
-    def get_land_buy_price(x: int, y: int) -> int:
-        return round(25 * 1.225 ** max(x, y)) * 100
+        view = FarmView(ctx, record)
+        return await view.update(), view, REPLY
 
     @farm.command('buy', aliases={'b', 'purchase', 'acquire'}, hybrid=True)
     @app_commands.describe(coordinate='The location of the area of land you want to buy, e.g. "A1" or "F6".')
@@ -268,7 +116,7 @@ class Farming(Cog):
         ):
             return 'Unlock at least one neighboring section of land first before unlocking this one.', BAD_ARGUMENT
 
-        price = self.get_land_buy_price(*coordinate)
+        price = get_land_buy_price(*coordinate)
         if record.wallet < price:
             return f'The price to buy this patch of land is {Emojis.coin} **{price:,}**, and you only have {Emojis.coin} **{record.wallet:,}**.', BAD_ARGUMENT
 
@@ -307,7 +155,7 @@ class Farming(Cog):
         if x < 4 or y < 4:
             return 'This patch of land was given to you by default; you cannot sell it.', BAD_ARGUMENT
 
-        price = self.get_land_buy_price(*coordinate) // 5
+        price = get_land_buy_price(*coordinate) // 5
         readable = CropInfo.into_coordinates(*coordinate)
 
         if not await ctx.confirm(
