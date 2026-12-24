@@ -1406,7 +1406,7 @@ class Multiplier(NamedTuple):
 
     @property
     def display(self) -> str:
-        inner = f'+**{self.multiplier:.1%}**' if self.stack_type is StackType.additive else f'x**{self.multiplier:.1}**'
+        inner = f'+**{self.multiplier:.1%}**' if self.stack_type is StackType.additive else f'x**{self.multiplier:g}**'
         base = f'- {self.title}: {inner} {"(global)" if self.is_global else ""}'
 
         if description := self.description:
@@ -1416,6 +1416,10 @@ class Multiplier(NamedTuple):
             base += f'\n  - Expires {format_dt(expires_at, "R")}'
 
         return base
+
+
+HOLIDAY_EXP_MULTIPLIER = 2
+HOLIDAY_ENDS_AT = datetime.datetime(2027, 1, 7, tzinfo=datetime.timezone.utc)
 
 
 def aggregate_multipliers(multipliers: Iterable[Multiplier]) -> float:
@@ -2892,6 +2896,15 @@ class UserRecord(BaseRecord):
         return self.cigarette_expiry and self.cigarette_expiry > discord.utils.utcnow()
 
     def walk_exp_multipliers(self, ctx: Context | None = None) -> Generator[Multiplier, Any, Any]:
+        yield from self._walk_exp_multipliers(ctx)
+
+        if discord.utils.utcnow() < HOLIDAY_ENDS_AT:  # last, so that it doubles everything above
+            yield Multiplier(
+                HOLIDAY_EXP_MULTIPLIER, '\U0001f384 Happy Holidays!',
+                expires_at=HOLIDAY_ENDS_AT, stack_type=StackType.multiplicative,
+            )
+
+    def _walk_exp_multipliers(self, ctx: Context | None = None) -> Generator[Multiplier, Any, Any]:
         yield Multiplier(
             self.base_exp_multiplier,
             'Base Multiplier',
