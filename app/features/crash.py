@@ -278,7 +278,7 @@ class CrashView(UserView):
             return f'\U0001f4a5 {player.user.mention} lost {Emojis.coin} **{player.bet:,}**'
 
         auto = f' \u2022 auto **{player.auto:.2f}x**' if player.auto else ''
-        return f'- {player.user.mention} bet {Emojis.coin} **{player.bet:,}**{auto}'
+        return f'{Emojis.warning} {player.user.mention} bet {Emojis.coin} **{player.bet:,}**{auto}'
 
     def build_embed(self, multiplier: float | None = None, *, finished: bool = False) -> discord.Embed:
         embed = discord.Embed(color=Colors.primary, timestamp=self.ctx.now)
