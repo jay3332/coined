@@ -16,7 +16,7 @@ INHERIT = sentinel('INHERIT', repr='INHERIT')
 
 class AnsiColor(IntEnum):
     default = 39
-    gray = 30
+    gray = 37  # 30 used to be gray, but Discord now renders it as black, which is unreadable in dark mode
     red = 31
     green = 32
     yellow = 33

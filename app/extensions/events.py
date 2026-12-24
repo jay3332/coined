@@ -8,10 +8,11 @@ import random
 import re
 from collections import defaultdict
 from logging import getLogger
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import better_exceptions
 import discord
+from discord import app_commands
 from discord.ext import commands, tasks
 from discord.ext.ipc import ClientPayload, Server
 from discord.utils import format_dt
@@ -124,7 +125,7 @@ class EventsCog(Cog, name='Events'):
             await channel.send(report, embed=embed)
         except BaseException as exc:
             await ctx.reply(
-                f'{heading}\n\n**Note that an error occured while trying to report this exception!** ({exc})\n'
+                f'{heading}\n\n**Note that an error occurred while trying to report this exception!** ({exc})\n'
                 f'Since no one could be notified of this error, please join our **support server** ({support_server}) '
                 'and report this error **with extra context**.',
             )
@@ -135,12 +136,38 @@ class EventsCog(Cog, name='Events'):
                 '**with extra context**!*',
             )
 
+    @staticmethod
+    async def _handle_http_error(
+        ctx: Context, error: discord.HTTPException, respond: Callable[..., Awaitable[Any]],
+    ) -> bool:
+        """Handles errors from Discord which aren't bugs. Returns whether the error was handled."""
+        if isinstance(error, discord.NotFound) and error.code in (10062, 10015):
+            # The interaction expired before we could respond, so there is no way to respond to it now
+            log.warning(f'Interaction for {ctx.command} expired before it could be responded to')
+            return True
+
+        if error.code in (200000, 200001):
+            message = 'This server\'s AutoMod blocked my response to this command. Try using it in another channel.'
+        elif isinstance(error, discord.Forbidden):
+            message = 'I don\'t have permission to respond to this command here. Try using it in another channel.'
+        else:
+            return False
+
+        log.warning(f'Could not respond to {ctx.command} in channel {ctx.channel.id}: {error}')
+        try:
+            await respond(message)
+        except discord.HTTPException:
+            pass
+        return True
+
     ERROR_PRIORITY = (IncompatibleItemType, BadItemArgument)
 
     @Cog.listener()
     async def on_command_error(self, ctx: Context, error: Exception) -> Any:
         # sourcery no-metrics
-        error = getattr(error, 'original', error)
+        # Errors in hybrid commands are wrapped more than once
+        while original := getattr(error, 'original', None):
+            error = original
 
         if isinstance(error, commands.BadUnionArgument):
             for err in error.errors:
@@ -152,8 +179,11 @@ class EventsCog(Cog, name='Events'):
 
         respond = functools.partial(ctx.send, reference=ctx.message, delete_after=30, ephemeral=True)
 
-        if isinstance(error, (commands.MissingPermissions, commands.BotMissingPermissions)):
+        if isinstance(error, (commands.MissingPermissions, commands.BotMissingPermissions, commands.NoPrivateMessage)):
             return await respond(error)
+
+        if isinstance(error, app_commands.TransformerError):
+            return await respond(f'I could not understand `{error.value}` as an input for this command.')
 
         blacklist = (
             commands.CommandNotFound,
@@ -169,7 +199,9 @@ class EventsCog(Cog, name='Events'):
                     discord.ui.Button(label='Jump to Transaction', url=error.lock.jump_url),
                 )
 
-            ctx.command.reset_cooldown(ctx)
+            # Transaction locks are checked before cooldowns, so there would be nothing to give back
+            if not isinstance(error, ActiveTransactionLock):
+                ctx.command.reset_cooldown(ctx)
             if isinstance(error, GenericError):
                 error.kwargs.setdefault('view', view)
                 return await respond(**error.kwargs)
@@ -182,7 +214,7 @@ class EventsCog(Cog, name='Events'):
                 pluralize(f'Calm down there! This command can only be used {error.number} time(s) at once per {error.per.name}.'),
             )
 
-        if isinstance(error, discord.NotFound) and error.code == 10062:
+        if isinstance(error, discord.HTTPException) and await self._handle_http_error(ctx, error, respond):
             return
 
         if isinstance(error, commands.CommandOnCooldown):
@@ -264,7 +296,7 @@ class EventsCog(Cog, name='Events'):
         builder.newline()
 
         offset = len(ctx.clean_prefix) + len(invoked_with)  # noqa
-        content = f'{" " * (lower + offset + 5)}{"^" * (upper - lower)} Error occured here'
+        content = f'{" " * (lower + offset + 5)}{"^" * (upper - lower)} Error occurred here'
         builder.append(content, color=AnsiColor.gray, bold=True).newline(2)
         builder.append(str(error), color=AnsiColor.red, bold=True)
 
@@ -349,7 +381,8 @@ class EventsCog(Cog, name='Events'):
 
     @Server.route()
     async def oauth_token_update(self, data: ClientPayload) -> dict[str, Any]:
-        record = await self.bot.db.get_user_record(data.user_id)
+        # Discord's API returns IDs as strings
+        record = await self.bot.db.get_user_record(int(data.user_id))
         token = await record.get_or_generate_token()
         await record.update(email=data.email)
         return {
@@ -421,7 +454,7 @@ class EventsCog(Cog, name='Events'):
         self._global_stats = {
             'users': len(self.bot.users),
             'guilds': len(self.bot.guilds),
-            'coins': sum(record.wallet + record.bank for record in self.bot.db.user_records.values()),
+            'coins': sum(record.wallet + record.bank for record in self.bot.db.user_records.values() if record.data),
         }
         self._global_stats_expiry = discord.utils.utcnow() + datetime.timedelta(minutes=10)
         return self._global_stats

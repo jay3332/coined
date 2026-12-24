@@ -23,7 +23,7 @@ Commands that are listed here are unlocked once you obtain and own a tool in you
 ## Repairing Tools
 
 Most tools have a **durability rating** which wears over time or due to misuse, for example \
-misidentitfying a fish while fishing. When your tool is damaged, you can *repair* it using the \
+misidentifying a fish while fishing. When your tool is damaged, you can *repair* it using the \
 {{/repair}} command.
 
 ## The Casino

@@ -21,8 +21,16 @@ T = TypeVar('T')
 
 
 class ArgumentParser(_ArgumentParser):
+    # argparse is made for command line programs: by default, it adds a --help flag that exits the entire process.
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault('add_help', False)
+        super().__init__(*args, **kwargs)
+
     def error(self, message: str) -> None:
         raise BadArgument(message)
+
+    def exit(self, status: int = 0, message: str | None = None) -> None:
+        raise BadArgument(message or 'Could not parse flags')
 
 
 @dataclass

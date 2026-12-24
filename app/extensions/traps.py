@@ -137,11 +137,10 @@ class TrapOffer(discord.ui.View):
         embed = discord.Embed(color=Colors.primary, description=(
             f'{self.setter.mention} picked a secret word and bets {Emojis.coin} **{self.stake:,}** that you\'ll say it '
             f'in this server within 24 hours.\n\n'
-            f'- **Say it**, and you lose {Emojis.coin} **{self.stake:,}**.\n'
-            f'- **Don\'t say it**, and you win {Emojis.coin} **{self.stake:,}**. '
-            f'You must send at least {MIN_MESSAGES} messages, or it\'s a draw.\n\n'
-            f'-# If you accept, both stakes are held until the trap ends, and I\'ll check your messages in this server '
-            f'for the word until then. Your messages are never saved.'
+            f'- If you say the word, you will lose {Emojis.coin} **{self.stake:,}**.\n'
+            f'- If you don\'t say the word, you will win **{self.stake:,}**.\n'
+            f'  If you send less than {MIN_MESSAGES} messages, nothing happens\n\n'
+            f'-# By accepting, {Emojis.coin} {self.stake:,} will be taken from {self.setter.name}\'s wallet.'
         ))
         embed.set_author(name=f'{self.setter.name} wants to set a word trap on you!')
         embed.set_footer(text='You can block all word traps with /settings set')
@@ -511,9 +510,9 @@ class Traps(Cog):
 
             trap = await self.create_trap(setter, target, word=word, stake=stake, agreed=False)
             return (
-                f'{TRAP_EMOJI} Trap set! If {target.mention} says **{word}** in this server before '
+                f'Trap set! If {target.mention} says **{word}** in this server before '
                 f'{format_dt(trap.expires_at, "f")}, you\'ll steal up to {Emojis.coin} **{stake:,}** from their wallet. '
-                f'If they don\'t, they get your stake.'
+                f'(And if they don\'t, {target.mention} will earn {Emojis.coin} {stake:,} from you!)'
             )
 
         if not channel.permissions_for(target).view_channel:
@@ -532,8 +531,8 @@ class Traps(Cog):
             raise BadArgument('I don\'t have permission to send messages in this channel.')
 
         return (
-            f'{TRAP_EMOJI} I\'ve asked {target.mention} to accept your trap. Your word is **{word}** and your stake is '
-            f'{Emojis.coin} **{stake:,}**, which is only taken if they accept.'
+            f'I\'ve asked {target.mention} to accept your trap. Your word is **{word}** and your stake is '
+            f'{Emojis.coin} **{stake:,}**.'
         )
 
     @group('trap', aliases={'traps', 'wordtrap', 'wordtraps'}, hybrid=True, fallback='list', expand_subcommands=True)

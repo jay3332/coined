@@ -268,7 +268,7 @@ class UnlockBackpack(ui.Button['BackpacksView']):
             )
 
         if self.backpack in record.unlocked_backpacks:
-            return await interaction.response.send_message('weird', ephemeral=True)
+            return await interaction.response.send_message('You already own this backpack.', ephemeral=True)
 
         if not await check_transaction_lock(container.ctx):
             return
@@ -287,8 +287,10 @@ class UnlockBackpack(ui.Button['BackpacksView']):
             return await next_interaction.response.edit_message(content='Cancelled.', view=None)
 
         async with get_transaction_lock(container.ctx, update_jump_url=True):
+            if self.backpack in record.unlocked_backpacks:  # Bought from another message in the meantime
+                return await next_interaction.response.edit_message(content='You already own this backpack.', view=None)
             updated = list(set(b.key for b in record.unlocked_backpacks) | {self.backpack.key})
-            async with container.ctx.db.acquire() as conn:
+            async with container.ctx.db.transaction(record) as conn:
                 await self.backpack.price.charge(record, connection=conn)
                 await record.update(unlocked_backpacks=updated, connection=conn)
 
@@ -450,9 +452,9 @@ class UnlockBiomeButton(ui.Button['BiomesView']):
             if not confirmed:
                 return await interaction.response.edit_message(content='Cancelled.', view=None)
 
-            async with self.parent.record.db.acquire() as conn:
+            async with record.db.transaction(record) as conn:
+                await req.price.charge(record, connection=conn)
                 await self.parent.digging.add_biome(self.biome, connection=conn)
-                await req.price.charge(self.parent.record, connection=conn)
 
             kwargs = self.parent.update()
             await interaction.response.edit_message(
@@ -800,10 +802,11 @@ class UnlockRailgunRow(ui.ActionRow['RailgunView']):
             return await next_interaction.response.edit_message(content='Cancelled.', view=None)
 
         async with get_transaction_lock(self.view.ctx, update_jump_url=True):
-            async with self.view.ctx.db.acquire() as conn:
+            if self.view.container.digging.railgun_unlocked:  # Bought from another message in the meantime
+                return await next_interaction.response.edit_message(content='You already own the railgun.', view=None)
+            async with self.view.ctx.db.transaction(record) as conn:
                 await record.update(dig_railgun_power_orbs=0, dig_railgun_cooldown_orbs=0, connection=conn)
                 await record.add(wallet=-self.PRICE, connection=conn)
-
 
         self.view.container.update()
         await next_interaction.response.edit_message(
@@ -1018,8 +1021,9 @@ class PurchaseDrillButton(ui.Button['DrillsContainer']):
                 return await next_interaction.response.edit_message(content='Cancelled.', view=None)
 
             price = self.price
-            await price.charge(record)
-            await self.parent.drills.add_drill()
+            async with record.db.transaction(record) as conn:
+                await price.charge(record, connection=conn)
+                await self.parent.drills.add_drill(connection=conn)
 
         await self.parent.update()
         dig_start_mention = '`.dig start`'  # self.parent.ctx.bot.tree.get_app_command('dig start').mention
@@ -1117,7 +1121,7 @@ class DrillStatUpgradeButton(ui.Button['DrillsView']):
                 await self.parent.update()
                 return await interaction.response.edit_message(view=self.parent.view)
 
-            async with self.parent.ctx.db.acquire() as conn, conn.transaction():
+            async with self.parent.ctx.db.transaction(self.parent.record) as conn:
                 await price.charge(self.parent.record, connection=conn)
                 await self._upgrade(connection=conn)
 
@@ -1204,7 +1208,7 @@ class DrillSkinButton(ui.Button['DrillsView']):
                     content=f'You need {price.principal_chunk} to buy this skin.', view=None,
                 )
 
-            async with ctx.db.acquire() as conn, conn.transaction():
+            async with ctx.db.transaction(record) as conn:
                 await price.charge(record, connection=conn)
                 await self.drill.equip_skin(self.skin, connection=conn)
 

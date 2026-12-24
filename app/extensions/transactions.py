@@ -12,6 +12,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from app.core import (
+    BAD_ARGUMENT,
     Cog,
     Command,
     Context,
@@ -25,6 +26,7 @@ from app.core import (
     user_max_concurrency,
 )
 from app.core.flags import Flags, store_true
+from app.core.helpers import check_transaction_lock, get_transaction_lock, process_message
 from app.data.items import Item, ItemRarity, ItemType, Items
 from app.data.pets import Pets
 from app.data.quests import QuestTemplates
@@ -116,30 +118,27 @@ class DropView(discord.ui.View):
         self.record: UserRecord = record
 
         self.winner: discord.Member | None = None
-        self._lock: asyncio.Lock = asyncio.Lock()
 
         self.embed.set_footer(text='')
 
     @discord.ui.button(label='Claim!', style=discord.ButtonStyle.success)
     async def claim(self, interaction: TypedInteraction, button: discord.ui.Button) -> None:
         if self.winner:
-            await interaction.response.send_message('This drop has already been claimed!', ephemeral=True)
+            return await interaction.response.send_message('This drop has already been claimed!', ephemeral=True)
 
-        async with self._lock:
-            self.winner = interaction.user
-            button.disabled = True
+        self.winner = interaction.user
+        self.stop()
+        button.disabled = True
 
-            embed = self.embed
-            embed.colour = Colors.success
-            embed.description = (
-                f'{self.ctx.author.mention} reclaimed their own drop of {self.entity}.'
-                if self.winner == self.ctx.author
-                else f'{self.winner.mention} was the first one to click the button! They have received {self.entity}.'
-            )
-            embed.set_author(name=f'Winner: {self.winner}', icon_url=self.winner.avatar.url)
-
-            await interaction.response.edit_message(embed=embed, view=self)
-            self.stop()
+        embed = self.embed
+        embed.colour = Colors.success
+        embed.description = (
+            f'{self.ctx.author.mention} reclaimed their own drop of {self.entity}.'
+            if self.winner == self.ctx.author
+            else f'{self.winner.mention} was the first one to click the button! They have received {self.entity}.'
+        )
+        embed.set_author(name=f'Winner: {self.winner}', icon_url=self.winner.display_avatar)
+        await interaction.response.edit_message(embed=embed, view=self)
 
     async def on_timeout(self) -> None:
         assert self.children
@@ -225,46 +224,57 @@ class RecipeView(UserView):
     async def _craft(self, amount: int = 1, *, interaction: TypedInteraction = None) -> Any:
         respond_error = partial(interaction.response.send_message, ephemeral=True) if interaction else self.ctx.reply
         respond = interaction.response.send_message if interaction else self.ctx.reply
-        extra = f' ({Emojis.coin} **{self.current.price * amount:,}** for {amount})' if amount > 1 else ''
+        recipe = self.current  # another recipe could be selected while this one is being crafted
+        extra = f' ({Emojis.coin} **{recipe.price * amount:,}** for {amount})' if amount > 1 else ''
 
-        if self.record.wallet < self.current.price * amount:
+        if amount <= 0:
+            return await respond_error('You no longer have the required ingredients or coins to craft this recipe.')
+
+        lock = get_transaction_lock(self.ctx)
+        if lock.locked():
+            return await respond_error(lock.reason or 'Please finish your pending transaction(s) first.')
+
+        if self.record.wallet < recipe.price * amount:
             return await respond_error(
-                f'Insufficient funds: Crafting one of this item costs {Emojis.coin} **{self.current.price:,}**{extra}, '
+                f'Insufficient funds: Crafting one of this item costs {Emojis.coin} **{recipe.price:,}**{extra}, '
                 f'you only have {Emojis.coin} **{self.record.wallet:,}**.',
             )
 
         manager = self.record.inventory_manager
         quantity_of = manager.cached.quantity_of
 
-        if any(quantity_of(item) < quantity * amount for item, quantity in self.current.ingredients.items()):
+        if any(quantity_of(item) < quantity * amount for item, quantity in recipe.ingredients.items()):
             extra = ', maybe try a lower amount?' if amount > 1 else ''
 
             return await respond_error(
                 f"You don't have enough of the required ingredients to craft this recipe{extra}",
             )
 
-        async with self.record.db.acquire() as conn:
-            await self.record.add(wallet=-self.current.price * amount, connection=conn)
+        try:
+            async with lock, self.record.db.transaction(self.record) as conn:
+                await self.record.add(wallet=-recipe.price * amount, connection=conn)
 
-            for item, quantity in self.current.ingredients.items():
-                await manager.add_item(item, -quantity * amount, connection=conn)
+                for item, quantity in recipe.ingredients.items():
+                    await manager.add_item(item, -quantity * amount, connection=conn)
 
-            for item, quantity in self.current.result.items():
-                await manager.add_item(item, quantity * amount, connection=conn)
+                for item, quantity in recipe.result.items():
+                    await manager.add_item(item, quantity * amount, connection=conn)
+        except commands.BadArgument as exc:
+            return await respond_error(str(exc))
 
         embed = discord.Embed(color=Colors.success, timestamp=self.ctx.now)
         embed.set_author(name='Crafted Successfully', icon_url=self.ctx.author.display_avatar)
 
         embed.add_field(
             name='Crafted',
-            value='\n'.join(f'{item.display_name} x{quantity * amount:,}' for item, quantity in self.current.result.items()),
+            value='\n'.join(f'{item.display_name} x{quantity * amount:,}' for item, quantity in recipe.result.items()),
             inline=False
         )
 
         embed.add_field(
             name='Ingredients Used',
-            value=f'{Emojis.coin} {self.current.price * amount:,}\n' + '\n'.join(
-                f'{item.display_name} x{quantity * amount:,}' for item, quantity in self.current.ingredients.items()
+            value=f'{Emojis.coin} {recipe.price * amount:,}\n' + '\n'.join(
+                f'{item.display_name} x{quantity * amount:,}' for item, quantity in recipe.ingredients.items()
             ),
             inline=False,
         )
@@ -728,12 +738,14 @@ class Transactions(Cog):
                 f'Your **{Pets.hamster.display}** finds you {Emojis.coin} **{money_back:,}** coins back!',
             )
 
-        async with ctx.db.acquire() as conn:
+        async with ctx.db.transaction(record) as conn:
+            await record.add(wallet=-price, connection=conn)
+            if money_back:
+                await record.add(wallet=money_back, connection=conn)
+            await inventory.add_item(item, quantity, connection=conn)
+
             await record.add_random_exp(10, 15, chance=0.5, ctx=ctx, connection=conn)
             await record.add_random_bank_space(10, 15, chance=0.5, connection=conn)
-
-            await record.add(wallet=-price + money_back, connection=conn)
-            await inventory.add_item(item, quantity, connection=conn)
 
         embed = discord.Embed(color=Colors.success, timestamp=ctx.now)
         embed.description = f'You bought {item.get_sentence_chunk(quantity)} for {Emojis.coin} **{price:,}** coins.'
@@ -768,6 +780,12 @@ class Transactions(Cog):
         item, quantity = item_and_quantity
         value = item.sell * quantity
 
+        # The buttons in the shop could be outdated
+        record = await ctx.db.get_user_record(ctx.author.id)
+        inventory = await record.inventory_manager.wait()
+        if (owned := inventory.cached.quantity_of(item)) < quantity:
+            return f'You don\'t have that many, you only own {item.get_sentence_chunk(owned)}.', BAD_ARGUMENT
+
         if not await ctx.confirm(
             f'Are you sure you want to sell {item.get_sentence_chunk(quantity)} in exchange for {Emojis.coin} **{value:,}**?',
             delete_after=True,
@@ -775,16 +793,14 @@ class Transactions(Cog):
         ):
             return 'Cancelled transaction.', REPLY
 
-        record = await ctx.db.get_user_record(ctx.author.id)
-        inventory = record.inventory_manager
         quests = await record.quest_manager.wait()
 
-        async with ctx.db.acquire() as conn:
+        async with ctx.db.transaction(record) as conn:
+            await inventory.add_item(item, -quantity, connection=conn)
+            await record.add(wallet=value, connection=conn)
+
             await record.add_random_exp(10, 15, chance=0.4, ctx=ctx, connection=conn)
             await record.add_random_bank_space(10, 15, chance=0.4, connection=conn)
-
-            await record.add(wallet=value, connection=conn)
-            await inventory.add_item(item, -quantity, connection=conn)
 
             if quest := quests.get_active_quest(QuestTemplates.sell_items):
                 await quest.add_progress(value, connection=conn)
@@ -863,7 +879,7 @@ class Transactions(Cog):
 
         if flags.all or flags.all_rarities:
             rarities = set(ItemRarity)
-        elif flags.all or flags.all_categories:
+        if flags.all or flags.all_categories:
             categories = set(ItemType)
 
         rarities = rarities or {ItemRarity.common, ItemRarity.uncommon, ItemRarity.rare}
@@ -898,7 +914,7 @@ class Transactions(Cog):
         if not await ctx.confirm(paginator=paginator, true='Confirm Bulk Sell'):
             return 'Alright, looks like we won\'t bulk sell today.', EDIT, dict(view=None)
 
-        async with ctx.db.acquire() as conn:
+        async with ctx.db.transaction(record) as conn:
             payload = {item.key: -quantity for item, quantity in items.items()}
             await record.inventory_manager.add_bulk(**payload, connection=conn)
             await record.add(wallet=total, connection=conn)
@@ -947,15 +963,14 @@ class Transactions(Cog):
         item, quantity = item_and_quantity
         record = await ctx.db.get_user_record(ctx.author.id)
 
-        async with ctx.db.acquire() as conn:
-            await record.add_random_exp(10, 15, chance=0.5, ctx=ctx, connection=conn)
-            await record.add_random_bank_space(10, 15, chance=0.4, connection=conn)
+        # The buttons in the shop could be outdated
+        inventory = await record.inventory_manager.wait()
+        if (owned := inventory.cached.quantity_of(item)) < quantity:
+            return f'You don\'t have that many, you only own {item.get_sentence_chunk(owned)}.', BAD_ARGUMENT
 
-            quantity = await item.use(ctx, quantity)
-
-            if quantity > 0 and item.dispose:
-                await record.inventory_manager.add_item(item, -quantity, connection=conn)
-
+        await record.add_random_exp(10, 15, chance=0.5, ctx=ctx)
+        await record.add_random_bank_space(10, 15, chance=0.4)
+        await item.use(ctx, quantity)
         await ctx.thumbs()
 
     @use.define_app_command()
@@ -980,12 +995,9 @@ class Transactions(Cog):
         """Remove the effects of active items."""
         record = await ctx.db.get_user_record(ctx.author.id)
 
-        async with ctx.db.acquire() as conn:
-            await record.add_random_exp(10, 15, chance=0.4, ctx=ctx, connection=conn)
-            await record.add_random_bank_space(10, 15, chance=0.4, connection=conn)
-
-            await item.remove(ctx)
-
+        await item.remove(ctx)
+        await record.add_random_exp(10, 15, chance=0.4, ctx=ctx)
+        await record.add_random_bank_space(10, 15, chance=0.4)
         await ctx.thumbs()
 
     @shop.autocomplete('item')
@@ -1037,7 +1049,10 @@ class Transactions(Cog):
         ):
             return 'Looks like we won\'t be repairing anything today.', REPLY
 
-        async with ctx.db.acquire() as conn:
+        if inventory.damage.get(item, item.durability) != damage:
+            return f'The condition of your **{item.display_name}** has changed, please try again.', ERROR
+
+        async with ctx.db.transaction(record) as conn:
             await record.add(wallet=-price, connection=conn)
             await inventory.add_item(item, -1, connection=conn)
             await inventory.reset_damage(item, connection=conn)
@@ -1107,8 +1122,12 @@ class Transactions(Cog):
 
         record = await ctx.db.get_user_record(ctx.author.id)
         their_record = await ctx.db.get_user_record(user.id)
+        # These would be loaded using another connection otherwise
+        await record.inventory_manager.wait()
+        await their_record.inventory_manager.wait()
+        await their_record.notifications_manager.wait()
 
-        async with ctx.db.acquire() as conn:
+        async with ctx.db.transaction(record, their_record) as conn:
             if isinstance(entity, int):
                 await record.add(wallet=-entity, connection=conn)
                 await their_record.add(wallet=entity, connection=conn)
@@ -1151,7 +1170,7 @@ class Transactions(Cog):
     async def share_app_command(
         self,
         ctx: Context,
-        user: discord.Member,
+        user: discord.User,
         quantity: str,
         item: app_commands.Transform[Item, ItemTransformer] = None,
     ) -> None:
@@ -1164,6 +1183,7 @@ class Transactions(Cog):
     @command(aliases={'giveaway'}, hybrid=True, with_app_command=False)
     @simple_cooldown(1, 30)
     @user_max_concurrency(1)
+    @commands.check(check_transaction_lock)
     async def drop(self, ctx: Context, *, entity: DropAmount | ItemAndQuantityConverter(DROP)):
         """Drop coins or items from your inventory into the chat.
 
@@ -1183,17 +1203,25 @@ class Transactions(Cog):
         entity_human = f"{Emojis.coin} **{entity:,}**" if isinstance(entity, int) else item.get_sentence_chunk(quantity)
         entity_type = 'coins' if isinstance(entity, int) else 'items'
 
-        if not await ctx.confirm(
-            f'Are you sure you want to drop {entity_human}?\n'
-            f'This will make the {entity_type} available for anyone in this channel to claim.',
-            edit=False,
-            replace_interaction=True,
-        ):
+        async def give_to(recipient: UserRecord) -> None:
             if isinstance(entity, int):
-                await record.add(wallet=entity)
+                await recipient.add(wallet=entity)
             else:
-                # noinspection PyUnboundLocalVariable
-                await inventory.add_item(item, quantity)
+                await recipient.inventory_manager.add_item(item, quantity)
+
+        try:
+            confirmed = await ctx.confirm(
+                f'Are you sure you want to drop {entity_human}?\n'
+                f'This will make the {entity_type} available for anyone in this channel to claim.',
+                edit=False,
+                replace_interaction=True,
+            )
+        except BaseException:
+            await give_to(record)
+            raise
+
+        if not confirmed:
+            await give_to(record)
             yield 'I guess we aren\'t dropping anything today then', dict(view=None), EDIT, NO_EXTRA
             return
 
@@ -1203,17 +1231,19 @@ class Transactions(Cog):
         embed.set_footer(text=f'Click the button below to retrieve your {entity_type}!')
 
         view = DropView(ctx, embed, entity_human, record)
-        yield '', embed, view, EDIT, NO_EXTRA
+        try:
+            # Sent like this since errors while sending would not be raised in here if this was yielded instead
+            await process_message(ctx, ('', embed, view, EDIT, NO_EXTRA))
+        except BaseException:
+            view.stop()
+            await give_to(view.winner and await ctx.db.get_user_record(view.winner.id) or record)
+            raise
 
         embed.set_footer(text='')
 
         await view.wait()
         if not view.winner:
-            if isinstance(entity, int):
-                await record.add(wallet=entity)
-            else:
-                # noinspection PyUnboundLocalVariable
-                await inventory.add_item(item, quantity)
+            await give_to(record)
 
             embed.description = f'No one clicked the button! Your {entity_type} have been returned.'
             embed.colour = Colors.error
@@ -1221,12 +1251,7 @@ class Transactions(Cog):
             await ctx.maybe_edit(embed=embed, view=view)
             return
 
-        winner_record = await ctx.db.get_user_record(view.winner.id)
-        if isinstance(entity, int):
-            await winner_record.add(wallet=entity)
-        else:
-            # noinspection PyUnboundLocalVariable
-            await winner_record.inventory_manager.add_item(item, quantity)
+        await give_to(await ctx.db.get_user_record(view.winner.id))
 
     @drop.define_app_command()
     @app_commands.describe(
@@ -1289,20 +1314,16 @@ class Transactions(Cog):
     async def prestige(self, ctx: Context) -> CommandResponse:
         """Prestige and start over in exchange for long-term multipliers."""
         record = await ctx.db.get_user_record(ctx.author.id)
-        inventory = await record.inventory_manager.wait()
+        await record.inventory_manager.wait()
 
         current_emoji = Emojis.get_prestige_emoji(record.prestige, trailing_ws=True)
         next_emoji = Emojis.get_prestige_emoji(next_prestige := record.prestige + 1, trailing_ws=True)
 
-        level_requirement = next_prestige * 20
-        meets_level = record.level >= level_requirement
-
-        bank_requirement = next_prestige * 50_000
-        meets_bank = record.bank >= bank_requirement
-
-        unique_items = sum(value > 0 for value in inventory.cached.values())
-        unique_items_requirement = min(48 + next_prestige * 2, len(list(Items.all())) - 4)
-        meets_unique_items = unique_items >= unique_items_requirement
+        requirements = PrestigeRequirements.of(record)
+        level_requirement, meets_level = requirements.level, requirements.meets_level
+        bank_requirement, meets_bank = requirements.bank, requirements.meets_bank
+        unique_items_requirement, meets_unique_items = requirements.unique_items, requirements.meets_unique_items
+        unique_items = requirements.unique_items_owned
 
         _ = lambda b: Emojis.enabled if b else Emojis.disabled
         progress = lambda ratio: f'{progress_bar(ratio)} ({min(ratio, 1.0):.1%})'
@@ -1330,7 +1351,7 @@ class Transactions(Cog):
             value=progress(unique_items / unique_items_requirement),
             inline=False,
         )
-        if meets_level and meets_bank and meets_unique_items:
+        if requirements.met:
             embed.set_footer(text='You meet all requirements to prestige!')
             view = PrestigeView(ctx, record=record, next_prestige=next_prestige)
             return embed, view, REPLY
@@ -1430,6 +1451,35 @@ class ActiveRepairRow(ActiveRow):
         return [ActiveRepairButton(paginator, item) for item in entry if isinstance(item, Item)]
 
 
+class PrestigeRequirements(NamedTuple):
+    """What a user needs in order to reach their next prestige."""
+    level: int
+    meets_level: bool
+    bank: int
+    meets_bank: bool
+    unique_items: int
+    unique_items_owned: int
+    meets_unique_items: bool
+
+    @classmethod
+    def of(cls, record: UserRecord) -> PrestigeRequirements:
+        next_prestige = record.prestige + 1
+        level = next_prestige * 20
+        bank = next_prestige * 50_000
+        unique_items = min(48 + next_prestige * 2, len(list(Items.all())) - 4)
+        owned = sum(value > 0 for value in record.inventory_manager.cached.values())
+
+        return cls(
+            level=level, meets_level=record.level >= level,
+            bank=bank, meets_bank=record.bank >= bank,
+            unique_items=unique_items, unique_items_owned=owned, meets_unique_items=owned >= unique_items,
+        )
+
+    @property
+    def met(self) -> bool:
+        return self.meets_level and self.meets_bank and self.meets_unique_items
+
+
 class PrestigeView(UserView):
     def __init__(self, ctx: Context, *, record: UserRecord, next_prestige: int) -> None:
         super().__init__(ctx.author, timeout=60)
@@ -1448,6 +1498,11 @@ class PrestigeView(UserView):
                 f'You are already performing a transaction{reason}. '
                 'Please finish it or wait until it is finished before prestiging.',
                 ephemeral=True,
+            )
+
+        if self.record.prestige + 1 != self.next_prestige:
+            return await interaction.response.send_message(
+                'You have already prestiged since this message was sent.', ephemeral=True,
             )
 
         async with lock:
@@ -1481,9 +1536,19 @@ class PrestigeView(UserView):
         view = ConfirmationView(user=self.ctx.author, true="Yes, let's prestige!", false='Maybe next time', timeout=120)
         if not await self.ctx.confirm(message, interaction=interaction, view=view):
             self.stop()
+            if not view.interaction:  # timed out
+                return
             return await view.interaction.response.send_message('Okay, we will postpone your prestige.', ephemeral=True)
 
-        async with self.ctx.db.acquire() as conn:
+        # Everything could have changed while waiting for confirmation
+        if not PrestigeRequirements.of(self.record).met:
+            self.stop()
+            return await view.interaction.response.send_message(
+                'You do not meet all requirements to prestige anymore.', ephemeral=True,
+            )
+
+        crops = await self.record.crop_manager.wait()
+        async with self.ctx.db.transaction(self.record) as conn:
             keep = {
                 item.key: quantity
                 for item, quantity in self.inventory.cached.items()
@@ -1497,10 +1562,11 @@ class PrestigeView(UserView):
             )
             inventory = self.record.inventory_manager
             await inventory.wipe(connection=conn)
-            await self.record.crop_manager.wipe_keeping_land(connection=conn)
+            await crops.wipe_keeping_land(connection=conn)
 
             # Replenish promised items
-            await inventory.update(**keep)
+            if keep:
+                await inventory.update(connection=conn, **keep)
             await inventory.add_item(Items.banknote, self.next_prestige, connection=conn)
             await inventory.add_item(crate, 1, connection=conn)
 

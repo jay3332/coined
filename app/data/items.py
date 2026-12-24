@@ -181,10 +181,6 @@ def fish_weights(
     return weights
 
 
-class OverrideQuantity(NamedTuple):
-    quantity: int
-
-
 class EnemyRef(NamedTuple):
     ref: str
     damage: tuple[int, int]
@@ -210,7 +206,7 @@ class Item(Generic[T]):
     buyable: bool = False
     sellable: bool = True
     giftable: bool = True
-    dispose: bool = False  # Dispose on use?
+    dispose: bool = False  # Whether using this consumes it. Usage callbacks have to do this with Item.consume
     singular: str = None
     plural: str = None
     rarity: ItemRarity = ItemRarity.common
@@ -296,34 +292,37 @@ class Item(Generic[T]):
         self.removal_callback = func
         return func
 
-    async def use(self, ctx: Context, quantity: int) -> int:
+    async def consume(self, record: UserRecord, quantity: int = 1, *, connection: asyncpg.Connection) -> None:
+        """Removes used items from the user's inventory. This fails if the user no longer has them.
+
+        This must be done in the same transaction as whatever using the item gives, and before it: if anything goes wrong,
+        the user should neither lose the item for nothing nor get to keep it.
+        """
+        assert self.dispose
+        await record.inventory_manager.add_item(self, -quantity, connection=connection)
+
+    async def use(self, ctx: Context, quantity: int) -> None:
         assert self.usable
 
         try:
             coro = self.usage_callback(ITEMS_INST, ctx, self, quantity)
         except TypeError:
             coro = self.usage_callback(ITEMS_INST, ctx, self)
-            quantity = 1
 
         try:
-            result = await coro
+            await coro
         except ItemUsageError as exc:
             await ctx.send(exc, reference=ctx.message)
-            return 0
-        else:
-            if isinstance(result, OverrideQuantity):
-                return result.quantity
-
-        return quantity
 
     async def remove(self, ctx: Context) -> None:
-        assert self.removable
+        if not self.removable:
+            raise BadArgument(f'{self.get_display_name(bold=True, plural=True)} do not have any effects to remove.')
 
         await self.removal_callback(ITEMS_INST, ctx, self)
 
 
 class ItemUsageError(Exception):
-    """When raised, disposed items will not be disposed."""
+    """Raised when an item cannot be used right now."""
 
 
 if TYPE_CHECKING:
@@ -493,7 +492,9 @@ class Items:
     @meth.to_use
     async def use_meth(self, ctx: Context, item: Item) -> None:
         record = await ctx.db.get_user_record(ctx.author.id)
-        await record.make_dead(reason='meth')
+        async with ctx.db.transaction(record) as conn:
+            await item.consume(record, connection=conn)
+            await record.make_dead(reason='meth', connection=conn)
         await ctx.reply(f'{item.emoji} You died')
 
     padlock = Item(
@@ -513,7 +514,9 @@ class Items:
         if record.padlock_active:
             raise ItemUsageError('You already have a padlock active!')
 
-        await record.update(padlock_active=True)
+        async with ctx.db.transaction(record) as conn:
+            await item.consume(record, connection=conn)
+            await record.update(padlock_active=True, connection=conn)
 
         await ctx.reply(f'{item.emoji} Successfully activated your padlock.')
 
@@ -566,9 +569,11 @@ class Items:
         await asyncio.sleep(random.uniform(2, 4))
         record = await ctx.db.get_user_record(ctx.author.id)
 
-        profit = np.sum(np.random.randint(1500, 3500, size=quantity)).astype(int)
+        profit = int(np.random.randint(1500, 3501, size=quantity).sum())
         additional = int(profit * record.prestige * 0.2)
-        await record.add(max_bank=profit + additional)
+        async with ctx.db.transaction(record) as conn:
+            await item.consume(record, quantity, connection=conn)
+            await record.add(max_bank=profit + additional, connection=conn)
 
         extra = ''
         if additional:
@@ -577,7 +582,7 @@ class Items:
                 f'{Emojis.get_prestige_emoji(record.prestige)} **Prestige {record.prestige}**.'
             )
 
-        await message.edit(content=pluralize(
+        await ctx.maybe_edit(message, pluralize(
             f'{item.emoji} Your {quantity} banknote(s) expanded your bank space by {Emojis.coin} **{profit:,}**.{extra}'
         ))
 
@@ -588,7 +593,7 @@ class Items:
         plural='Cheese',
         emoji='<:cheese:1379661048126373970>',
         description=(
-            'A lucsious slice of cheese. Eating (using) these will increase your permanent EXP multiplier. '
+            'A luscious slice of cheese. Eating (using) these will increase your permanent EXP multiplier. '
             'There is a super small chance (2% per slice of cheese) you could die from lactose intolerance, though.'
         ),
         price=7500,
@@ -608,7 +613,7 @@ class Items:
         return f'{quantity:,} slices of {item.name}'
 
     @cheese.to_use
-    async def use_cheese(self, ctx: Context, item: Item, quantity: int) -> OverrideQuantity | None:
+    async def use_cheese(self, ctx: Context, item: Item, quantity: int) -> None:
         if quantity > 500:
             raise ItemUsageError('You can only eat up to 500 slices of cheese at a time.')
 
@@ -621,25 +626,34 @@ class Items:
         # Simulate chances
         simulator = (i for i in range(quantity) if random.random() < 0.02)
         died_on = next(simulator, None)
-        if died_on is not None:
-            await record.make_dead(reason='You died due to lactose intolerance from eating cheese.')
-            
-            if quantity <= 1:
-                await original.edit(content=f'{item.emoji} You {self.CHEESE_DEATH_MESSAGE}')
-                return
-
-            if died_on == 0:
-                await original.edit(content=(
-                    f'{item.emoji} You eat the first slice of cheese {self.CHEESE_DEATH_MESSAGE_END}\n'
-                    'The rest of your cheese was left untouched.'
-                ))
-                return OverrideQuantity(1)
-
         used_quantity = died_on + 1 if died_on is not None else quantity
         working_quantity = died_on if died_on is not None else quantity
         # simulate random distrobution
-        if gain := sum(random.uniform(0.001, 0.01) for _ in range(working_quantity)):
-            await record.add(exp_multiplier=gain)
+        gain = sum(random.uniform(0.001, 0.01) for _ in range(working_quantity))
+
+        pets = await record.pet_manager.wait()
+        extra = 0
+        if mouse := pets.get_active_pet(Pets.mouse):
+            extra = gain * (0.05 + mouse.level * 0.005)
+
+        async with ctx.db.transaction(record) as conn:
+            await item.consume(record, used_quantity, connection=conn)
+            if gain:
+                await record.add(exp_multiplier=gain + extra, connection=conn)
+            if died_on is not None:
+                await record.make_dead(
+                    reason='You died due to lactose intolerance from eating cheese.', connection=conn,
+                )
+
+        if died_on == 0:
+            await ctx.maybe_edit(
+                original,
+                f'{item.emoji} You {self.CHEESE_DEATH_MESSAGE}' if quantity <= 1 else (
+                    f'{item.emoji} You eat the first slice of cheese {self.CHEESE_DEATH_MESSAGE_END}\n'
+                    'The rest of your cheese was left untouched.'
+                ),
+            )
+            return
 
         readable = self._format_in_slices(item, working_quantity)
         content = dedent(f'''
@@ -652,14 +666,10 @@ class Items:
                 f'\n\N{WARNING SIGN}\ufe0f On eating your **{ordinal(used_quantity)}** slice of cheese, you {self.CHEESE_DEATH_MESSAGE}'
             )
 
-        pets = await record.pet_manager.wait()
-        if mouse := pets.get_active_pet(Pets.mouse):
-            multiplier = 0.05 + mouse.level * 0.005
-            gain += (extra := gain * multiplier)
+        if extra:
             content += f'\n{Pets.mouse.emoji} Your mouse gave you extra **{extra:.03%}** EXP multiplier!'
 
-        await original.edit(content=content)
-        return OverrideQuantity(used_quantity)
+        await ctx.maybe_edit(original, content)
 
     cigarette = Item(
         type=ItemType.tool,
@@ -694,13 +704,18 @@ class Items:
         await asyncio.sleep(random.uniform(2, 4))
 
         if random.random() < 0.05:
-            await ctx.maybe_edit(original, reason := random.choice(self.CIGARETTE_DEATH_REASONS))
-            await record.make_dead(reason=reason)
+            reason = random.choice(self.CIGARETTE_DEATH_REASONS)
+            async with ctx.db.transaction(record) as conn:
+                await item.consume(record, connection=conn)
+                await record.make_dead(reason=reason, connection=conn)
+            await ctx.maybe_edit(original, reason)
             return
 
         duration = random.randint(300, 1800)
         expiry = ctx.now + datetime.timedelta(seconds=duration)
-        await record.update(cigarette_expiry=expiry)
+        async with ctx.db.transaction(record) as conn:
+            await item.consume(record, connection=conn)
+            await record.update(cigarette_expiry=expiry, connection=conn)
         await ctx.maybe_edit(
             original,
             f'{item.emoji} You are now smoking a cigarette. You will have a temporary **+200% XP multiplier** '
@@ -733,7 +748,7 @@ class Items:
         key='key',
         name='Key',
         emoji='\U0001f511',
-        description='A key that has a small chance (25%) to open a padlock (when robbing). This can\'t be directrly bought; only received from commands.',
+        description='A key that has a small chance (25%) to open a padlock (when robbing). This can\'t be directly bought; only received from commands.',
         rarity=ItemRarity.rare,
         sell=5_000,
     )
@@ -973,7 +988,7 @@ class Items:
 
     dust_mite = Item(
         type=ItemType.miscellaneous,
-        key='dust_mte',
+        key='dust_mite',
         name='Dust Mite',
         emoji='<:dust_mite:1384399956772786256>',
         description='A tiny, microscopic creature that lives in dust. Who wants these anyways?',
@@ -1328,7 +1343,7 @@ class Items:
         name='Rainbow Trout',
         plural='Rainbow Trout',
         emoji='<:rainbow_trout:1379661176065228993>',
-        description='Colorful freshwater fish known for their virabnt hues.',
+        description='Colorful freshwater fish known for their vibrant hues.',
         rarity=ItemRarity.epic,
         sell=2300,
         energy=50,
@@ -1478,7 +1493,7 @@ class Items:
         name='Copper',
         plural='Copper',
         emoji='<:copper:1379661056250740898>',
-        description='A soft metal with high thermal and electrial conductivity.',
+        description='A soft metal with high thermal and electrical conductivity.',
         sell=200,
         hp=4,
     )
@@ -1816,31 +1831,27 @@ class Items:
             formatted = f'{quantity:,} {crate.plural}'
 
         original = await ctx.send(f'{crate.emoji} Opening {formatted}...', reference=ctx.message)
+        record = await ctx.db.get_user_record(ctx.author.id)
 
         metadata = crate.metadata
-        profit = np.sum(np.random.randint(metadata.minimum, metadata.maximum, size=quantity)).astype(int)
-        orbs = (
-            sum(
-                0 if random.random() >= metadata.orbs_chance else random.randint(*metadata.orbs_quantity)
-                for _ in range(quantity)
-            )
+        profit = int(np.random.randint(metadata.minimum, metadata.maximum + 1, size=quantity).sum())
+        orbs = sum(
+            random.randint(*metadata.orbs_quantity) if random.random() < metadata.orbs_chance else 0
+            for _ in range(quantity)
         )
+        items = defaultdict(int)
 
-        async with ctx.db.acquire() as conn:
-            record = await ctx.db.get_user_record(ctx.author.id)
-            await record.add(wallet=profit, orbs=orbs, connection=conn)
+        for _ in range(quantity):
+            for item, (chance, lower, upper) in metadata.items.items():
+                if random.random() >= chance:
+                    continue
 
-            items = defaultdict(int)
-            for _ in range(quantity):
-                for item, (chance, lower, upper) in metadata.items.items():
-                    if random.random() >= chance:
-                        continue
+                items[item] += random.randint(lower, upper)
+                break
 
-                    amount = random.randint(lower, upper)
-
-                    items[item] += amount
-                    await record.inventory_manager.add_item(item, amount, connection=conn)
-                    break
+        async with ctx.db.transaction(record) as conn:
+            await crate.consume(record, quantity, connection=conn)
+            await Reward(coins=profit, items=items, orbs=orbs).apply(record, connection=conn)
 
         await asyncio.sleep(random.uniform(1.5, 3.5))
 
@@ -1850,7 +1861,7 @@ class Items:
         readable += '\n'.join(
             f'{item.emoji} {item.name} x{quantity:,}' for item, quantity in items.items()
         )
-        await original.edit(content=f'You opened {formatted} and received:\n{readable}')
+        await ctx.maybe_edit(original, f'You opened {formatted} and received:\n{readable}')
 
     net = Net(
         key='net',

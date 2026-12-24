@@ -6,6 +6,7 @@ from asyncio import sleep
 from datetime import timedelta
 from math import cos, degrees, pi, sin
 from io import BytesIO
+from logging import getLogger
 from typing import ClassVar, TypeVar, TYPE_CHECKING
 
 import discord
@@ -25,6 +26,8 @@ if TYPE_CHECKING:
     from app.database import UserRecord
 
     T = TypeVar('T')
+
+log = getLogger(__name__)
 
 WHEEL_RESET_INTERVAL: timedelta = timedelta(hours=6)
 COIN_REWARDS: dict[int, int] = {
@@ -193,12 +196,24 @@ class Wheel:
 
 
 class WheelActionRow(ui.ActionRow['WheelView']):
+    # spins this cycle -> (price in coins, price in orbs), where None means that it can't be bought with that currency
+    PRICES: ClassVar[dict[int, tuple[int | None, int | None]]] = {
+        0: (0, None),
+        1: (5_000, None),
+        2: (50_000, 10),
+        3: (500_000, 40),
+        4: (5_000_000, 80),
+        5: (None, 120),
+    }
+
     def __init__(self, parent: WheelContainer) -> None:
         super().__init__()
         self.parent: WheelContainer = parent
         self.wheel: Wheel = parent.wheel
-        self.price_to_spin: int = 0
-        self.orbs_to_spin: int = 0
+        self.price_to_spin: int | None = 0
+        self.orbs_to_spin: int | None = None
+        self.expected_spins: int = 0  # how many spins the price is based on
+        self.is_spinning: bool = False
 
     def update(self) -> None:
         self.clear_items()
@@ -207,34 +222,23 @@ class WheelActionRow(ui.ActionRow['WheelView']):
             self.add_item(self.vote_spin)
             return
 
+        self.expected_spins = total_spins
+        self.price_to_spin, self.orbs_to_spin = self.PRICES.get(total_spins, (None, None))
+
+        self.spin.disabled = False
         self.spin.emoji = Emojis.coin
-        match total_spins:
-            case 0:
-                self.price_to_spin = 0
-                self.spin.emoji = None
-                self.spin.label = 'Spin!'
-            case 1:
-                self.price_to_spin = 5_000
-            case 2:
-                self.price_to_spin = 50_000
-                self.orbs_to_spin = 10
-            case 3:
-                self.price_to_spin = 500_000
-                self.orbs_to_spin = 40
-            case 4:
-                self.price_to_spin = 5_000_000
-                self.orbs_to_spin = 80
-            case 5:
-                self.orbs_to_spin = 120
-            case _:
-                self.spin.disabled = True
-                self.spin.emoji = None
-                self.spin.label = 'Max spins reached'
-
-        if self.price_to_spin and not self.spin.disabled:
+        if self.price_to_spin:
             self.spin.label = f'Spin for {self.price_to_spin:,} coins'
-        self.add_item(self.spin)
+        elif self.price_to_spin == 0:
+            self.spin.emoji = None
+            self.spin.label = 'Spin!'
+        elif self.orbs_to_spin is None:
+            self.spin.disabled = True
+            self.spin.emoji = None
+            self.spin.label = 'Max spins reached'
 
+        if self.price_to_spin is not None or self.orbs_to_spin is None:
+            self.add_item(self.spin)
         if self.orbs_to_spin:
             self.spin_for_orbs.label = f'Spin for {self.orbs_to_spin:,} orbs'
             self.spin_for_orbs.disabled = False
@@ -246,36 +250,78 @@ class WheelActionRow(ui.ActionRow['WheelView']):
                 btn.disabled = disabled
         self.parent.refresh_button.disabled = disabled
 
-    async def _spin(self, interaction: TypedInteraction, after: callable) -> None:
+    async def _claim_spin(self, *, voted: bool, price: int, orbs: int, expected_spins: int) -> Reward | None:
+        """Takes the price of a spin and gives its reward. Returns ``None`` if this spin is not available anymore."""
+        record = self.view.record
+        await record.inventory_manager.wait()
+
+        async with record.db.transaction(record) as conn:
+            # The wheel could have been spun from another message, so check what is actually stored
+            record.data.update(
+                await conn.fetchrow('SELECT * FROM users WHERE user_id = $1 FOR UPDATE', record.user_id),
+            )
+            if voted:
+                if not self.parent.has_free_vote_spin:
+                    return None
+                await record.update(redeemed_vote_wheel_spin=True, connection=conn)
+            else:
+                if record.wheel_spins_this_cycle != expected_spins:
+                    return None
+                if record.orbs < orbs:
+                    return None
+                await record.add(wallet=-price, orbs=-orbs, wheel_spins_this_cycle=1, connection=conn)
+
+            self.wheel.spin()
+            reward = self.view.rewards[self.wheel.choice]
+            await reward.apply(record, connection=conn)
+            return reward
+
+    async def _spin(self, interaction: TypedInteraction, *, voted: bool = False, use_orbs: bool = False) -> bool:
+        """Returns whether the wheel was spun."""
+        # Use the price which was shown when the button was clicked, as it can change while we are waiting
+        price, orbs = (0, self.orbs_to_spin) if use_orbs else (self.price_to_spin, 0)
+        expected_spins = self.expected_spins
         await interaction.response.defer()
-        self.wheel.spin()
-        self.set_disabled(True)
+        reward = await self._claim_spin(voted=voted, price=price or 0, orbs=orbs or 0, expected_spins=expected_spins)
+        if reward is None:
+            await self.parent.update()
+            await interaction.edit_original_response(view=self.view)
+            await interaction.followup.send('This wheel was outdated, so I\'ve refreshed it.', ephemeral=True)
+            return False
 
-        await interaction.edit_original_response(
-            view=self.view,
-            attachments=[await self.wheel.render()],
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
-
-        reward = self.view.rewards[self.wheel.choice]
+        # At this point, the reward was already given, so it doesn't matter if any of this fails
         self.view.total_reward += reward
-        self.set_disabled(False)
+        self.set_disabled(True)
+        try:
+            await interaction.edit_original_response(
+                view=self.view,
+                attachments=[await self.wheel.render()],
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException as exc:
+            log.warning(f'Could not send wheel animation: {exc}')
+        else:
+            await sleep(self.wheel.total_t + 0.1)
+        finally:
+            self.set_disabled(False)
 
-        async with self.view.record.db.acquire() as conn:
-            await reward.apply(self.view.record, connection=conn)
-            await after(self.view.record)
         await self.parent.update()
-
-        await sleep(self.wheel.total_t + 0.1)
-        await interaction.edit_original_response(
-            view=self.view,
-            attachments=[await self.wheel.render_preview(self.wheel.total_t)],
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        try:
+            await interaction.edit_original_response(
+                view=self.view,
+                attachments=[await self.wheel.render_preview(self.wheel.total_t)],
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException:
+            await interaction.followup.send(f'You spun {reward.short}!', ephemeral=True)
+        return True
 
     @ui.button(label='Spin!', style=discord.ButtonStyle.primary)
-    async def spin(self, interaction: TypedInteraction, _btn: ui.Button):
-        price = self.price_to_spin
+    async def spin(self, interaction: TypedInteraction, btn: ui.Button):
+        if self.is_spinning or btn.disabled:
+            return await interaction.response.defer()
+
+        price = self.price_to_spin or 0
         if self.view.record.wallet < price:
             return await interaction.response.send_message(
                 f'You need {Emojis.coin} **{price:,}** to spin the wheel, but you only have'
@@ -283,10 +329,13 @@ class WheelActionRow(ui.ActionRow['WheelView']):
                 ephemeral=True,
             )
 
-        async with self.parent._spin_lock:
-            await self.view.record.add(wallet=-price)
-            await self._spin(interaction, lambda record: record.add(wheel_spins_this_cycle=1))
-        if price:
+        self.is_spinning = True
+        try:
+            spun = await self._spin(interaction)
+        finally:
+            self.is_spinning = False
+
+        if spun and price:
             await interaction.followup.send(
                 f'Spent {Emojis.coin} **{price:,}** to spin the wheel.\n'
                 f'{Emojis.Expansion.standalone} You now have {Emojis.coin} **{self.view.record.wallet:,}**',
@@ -295,6 +344,9 @@ class WheelActionRow(ui.ActionRow['WheelView']):
 
     @ui.button(label='Spin for Orbs!', emoji=Emojis.orb, style=discord.ButtonStyle.primary)
     async def spin_for_orbs(self, interaction: TypedInteraction, _btn: ui.Button):
+        if self.is_spinning or not self.orbs_to_spin:
+            return await interaction.response.defer()
+
         orbs_required = self.orbs_to_spin
         if self.view.record.orbs < orbs_required:
             return await interaction.response.send_message(
@@ -303,19 +355,29 @@ class WheelActionRow(ui.ActionRow['WheelView']):
                 ephemeral=True,
             )
 
-        async with self.parent._spin_lock:
-            await self.view.record.add(orbs=-orbs_required)
-            await self._spin(interaction, lambda record: record.add(wheel_spins_this_cycle=1))
-        await interaction.followup.send(
-            f'Spent {Emojis.orb} **{orbs_required:,}** to spin the wheel.\n'
-            f'{Emojis.Expansion.standalone} You now have {Emojis.orb} **{self.view.record.orbs:,}**',
-            ephemeral=True,
-        )
+        self.is_spinning = True
+        try:
+            spun = await self._spin(interaction, use_orbs=True)
+        finally:
+            self.is_spinning = False
+
+        if spun:
+            await interaction.followup.send(
+                f'Spent {Emojis.orb} **{orbs_required:,}** to spin the wheel.\n'
+                f'{Emojis.Expansion.standalone} You now have {Emojis.orb} **{self.view.record.orbs:,}**',
+                ephemeral=True,
+            )
 
     @ui.button(label='Spin again (Thanks for voting!)', style=discord.ButtonStyle.primary)
     async def vote_spin(self, interaction: TypedInteraction, _btn: ui.Button):
-        async with self.parent._spin_lock:
-            await self._spin(interaction, lambda record: record.update(redeemed_vote_wheel_spin=True))
+        if self.is_spinning:
+            return await interaction.response.defer()
+
+        self.is_spinning = True
+        try:
+            await self._spin(interaction, voted=True)
+        finally:
+            self.is_spinning = False
 
 
 class RefreshButton(ui.Button['WheelView']):

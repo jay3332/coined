@@ -102,8 +102,8 @@ class PetsCog(Cog, name='Pets'):
                 data = await resp.json()
                 api_latency = self._last_measured_api_latency = data['metrics'][0]['summary']['mean'] / 1000
                 self._last_measured_api_latency_minute = perf_minute
-        except asyncio.TimeoutError:
-            pass
+        except (aiohttp.ClientError, asyncio.TimeoutError, LookupError, TypeError, ValueError):
+            pass  # The last three are for responses that aren't what we expect, such as invalid JSON
         return api_latency
 
     async def get_tolerable_wait_time(self, *, window: float, min: float = 0.5) -> float:
@@ -538,7 +538,7 @@ class EquipPetSelect(ui.Select):
             or PetsCog.PET_MAX_OPERATIONS_COUNT
         )
         if not await self.ctx.confirm(
-            'Are you want sure you want to update your equipped pets?\n'
+            'Are you sure you want to update your equipped pets?\n'
             f'This will cost you **{operations / 2}** pet swaps (you have {remaining / 2} remaining).',
             interaction=interaction,
             ephemeral=True,
@@ -829,7 +829,7 @@ class HuntTargetButton(discord.ui.Button['HuntView']):
 
 class HuntView(UserView):  # CHANGE TO UserView
     def __init__(self, ctx: Context, record: UserRecord, continuation: discord.ui.View | None = None) -> None:
-        super().__init__(ctx.author, timeout=15)  # if this doesn't time out in 15 seconds, an error likely occured
+        super().__init__(ctx.author, timeout=15)  # if this doesn't time out in 15 seconds, an error likely occurred
         for i in range(20):
             self.add_item(HuntMissButton(ctx, row=i % 5))
         self.ctx = ctx

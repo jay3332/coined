@@ -200,7 +200,8 @@ async def CaseInsensitiveMemberConverter(ctx: Context, argument: str) -> discord
                 or str(member).lower() == argument  # legacy discriminators support
             )
 
-        if found := discord.utils.find(check, ctx.guild.members):
+        members = ctx.guild.members if ctx.guild else (ctx.author, ctx.bot.user)
+        if found := discord.utils.find(check, members):
             return found
 
         raise MemberNotFound(argument)

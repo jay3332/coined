@@ -7,8 +7,9 @@ import random
 from collections import defaultdict, deque
 from datetime import timedelta
 from html import unescape
+from logging import getLogger
 from textwrap import dedent
-from typing import Any, Generic, Literal, NamedTuple, Sequence, TypeVar, TYPE_CHECKING
+from typing import Any, Callable, Generic, Literal, NamedTuple, Sequence, TypeVar, TYPE_CHECKING
 
 import discord
 from discord import app_commands
@@ -36,7 +37,7 @@ from app.data.items import EnemyRef, FishingPoleMetadata, Item, ItemRarity, Item
 from app.data.pets import Pet, Pets
 from app.data.quests import QUEST_PASS_CURVE, QUEST_PASS_REWARDS, QuestTemplates, QuestSlot, reward_for_achieving_tier
 from app.data.skills import RobberyTrainingButton
-from app.database import NotificationData, QuestManager, QuestRecord, RobFailReason, UserRecord
+from app.database import InsufficientItems, NotificationData, QuestManager, QuestRecord, RobFailReason, UserRecord
 from app.extensions.misc import _get_retry_after
 from app.features.battles import PvEBattleView
 from app.features.wheel import WheelView
@@ -56,7 +57,51 @@ from app.util.views import AnyUser, StaticCommandButton, UserLayoutView, UserVie
 from config import Colors, Emojis
 
 if TYPE_CHECKING:
+    import asyncpg
+
     from app.util.types import CommandResponse, TypedInteraction
+
+log = getLogger(__name__)
+
+
+async def try_defer(ctx: Context, *, ephemeral: bool = False) -> None:
+    """Tells Discord that a response is on its way, since it only waits for three seconds.
+
+    Failures are ignored as cooldowns were already used at this point, so rewards should be given regardless.
+    """
+    if ctx.interaction and not ctx.interaction.response.is_done():
+        try:
+            await ctx.defer(ephemeral=ephemeral)
+        except discord.HTTPException as exc:
+            log.warning(f'Could not defer {ctx.command}: {exc}')
+
+
+async def charge_fine(
+    record: UserRecord, calculate: Callable[[int], float], *, recipient: UserRecord | None = None,
+) -> tuple[int, float]:
+    """Takes a fine from a user, optionally giving it to someone else.
+
+    The fine is calculated from what is in their wallet right now, and it is never more than that.
+    Returns the fine and what fraction of their wallet it was.
+    """
+    records = [record, recipient] if recipient else [record]
+    async with record.db.transaction(*records) as conn:
+        wallet = (await lock_wallets(conn, *records))[record.user_id]
+        fine = max(min(round(calculate(wallet)), wallet), 0)
+        if fine:
+            await record.add(wallet=-fine, connection=conn)
+            if recipient:
+                await recipient.add(wallet=fine, connection=conn)
+
+    return fine, fine / wallet if wallet else 0
+
+
+async def lock_wallets(conn: asyncpg.Connection, *records: UserRecord) -> dict[int, int]:
+    """Returns what is stored in each wallet, and prevents them from being changed until the transaction ends."""
+    # These are always locked in the same order so that two of these can't wait for each other
+    query = 'SELECT user_id, wallet FROM users WHERE user_id = ANY($1::BIGINT[]) ORDER BY user_id FOR UPDATE'
+    rows = await conn.fetch(query, [record.user_id for record in records])
+    return {row['user_id']: row['wallet'] for row in rows}
 
 
 class SearchArea(NamedTuple):
@@ -256,8 +301,8 @@ class Profit(Cog):
         "{0} handed you {1} without hesitation.",
         "Nice stuff, you received {1} from {0}.",
         "{0} scooped up {1} from the toilet and handed it to you.",
-        "{0} made {1} magically appear into your possesion.",
-        "{0} vomitted out {1} and gave it to you.",
+        "{0} made {1} magically appear into your possession.",
+        "{0} vomited out {1} and gave it to you.",
         "{0} pulls out {1} from their rectum and gives it to you. Gross.",
         "{0}: Poor soul. Here's {1}",
         "{0} gave you {1} because they felt bad for you.",
@@ -468,7 +513,6 @@ class Profit(Cog):
         record = await ctx.db.get_user_record(ctx.author.id)
         await record.add_random_exp(4, 7, ctx=ctx)
         await record.add_random_bank_space(10, 15, chance=0.45)
-        await record.add(wallet=-amount)
 
         def make_embed(c: int = Colors.primary) -> discord.Embed:
             e = discord.Embed(timestamp=ctx.now, color=c)
@@ -477,21 +521,26 @@ class Profit(Cog):
             return e
 
         multiplier = 0
+        earned = 0
         yield f'{Emojis.loading} Please wait...', REPLY
+        await record.add(wallet=-amount)
+        # The initial investment is only returned, not earned, so multipliers must not apply to it
+        coin_multiplier = record.coin_multiplier_in_ctx(ctx)
 
         for _ in range(5):
             if random.random() > 0.15:
                 multiplier += random.uniform(.13, .19)
+                earned = round(amount * multiplier * coin_multiplier)
 
                 embed = make_embed()
                 embed.description = f'{Emojis.loading} Investing...'
 
                 embed.add_field(name="Earnings", value=dedent(f"""
-                    {multiplier:,.1%} of initial value
-                    {Emojis.Expansion.standalone} {Emojis.coin} +{round(amount * multiplier):,}
+                    {earned / amount:,.1%} of initial value
+                    {Emojis.Expansion.standalone} {Emojis.coin} +{earned:,}
                 """), inline=False)
 
-                embed.add_field(name="Total Return", value=f"{Emojis.coin} {amount * (1 + multiplier):,.0f}")
+                embed.add_field(name="Total Return", value=f"{Emojis.coin} {amount + earned:,}")
 
                 yield embed, EDIT
 
@@ -504,17 +553,17 @@ class Profit(Cog):
 
             await asyncio.sleep(2)
 
-        profit = await record.add_coins(round(amount * (1 + multiplier)), ctx=ctx)
+        await record.add_coins(amount + earned, multiplier=1)
 
         embed = make_embed(Colors.success)
         embed.description = 'Success! Your investment succeeded.'
 
         embed.add_field(name="Earnings", value=dedent(f"""
-            {multiplier:,.1%} of initial value
-            {Emojis.Expansion.standalone} {Emojis.coin} +{amount * multiplier:,.0f}
+            {earned / amount:,.1%} of initial value
+            {Emojis.Expansion.standalone} {Emojis.coin} +{earned:,}
         """), inline=False)
 
-        embed.add_field(name="Total Return", value=f"{Emojis.coin} {profit:,}")
+        embed.add_field(name="Total Return", value=f"{Emojis.coin} {amount + earned:,}")
         yield "", embed, EDIT
 
     SEARCH_AREAS = {
@@ -869,6 +918,7 @@ class Profit(Cog):
     @user_max_concurrency(1)
     async def crime(self, ctx: Context):
         """Commit a crime and hope for profit."""
+        await try_defer(ctx, ephemeral=True)  # The first response is ephemeral
         view: SearchView[CrimeData] = SearchView(ctx, random.sample(list(self.CRIMES), 3), self.CRIMES)
         yield f'\U0001f92b {ctx.author.mention}, Which crime would you like to commit?', view, REPLY, EPHEMERAL
 
@@ -1151,6 +1201,7 @@ class Profit(Cog):
     @cooldown_message('This command is named hourly for a reason.')
     async def hourly(self, ctx: Context) -> CommandResponse:
         """Claim your hourly crate."""
+        await try_defer(ctx)
         record = await ctx.db.get_user_record(ctx.author.id)
         inventory = record.inventory_manager
 
@@ -1182,6 +1233,7 @@ class Profit(Cog):
     @cooldown_message('This command is named daily for a reason.')
     async def daily(self, ctx: Context) -> CommandResponse:
         """Claim your daily reward!"""
+        await try_defer(ctx)
         record = await ctx.db.get_user_record(ctx.author.id)
         cooldowns = await record.cooldown_manager.wait()
 
@@ -1213,6 +1265,7 @@ class Profit(Cog):
     @cooldown_message('This command is named weekly for a reason.')
     async def weekly(self, ctx: Context) -> CommandResponse:
         """Claim your weekly reward!"""
+        await try_defer(ctx)
         record = await ctx.db.get_user_record(ctx.author.id)
         cooldowns = await record.cooldown_manager.wait()
 
@@ -1312,7 +1365,25 @@ class Profit(Cog):
         )
         return entry
 
+    def _check_robbable(self, ctx: Context, user: discord.Member, record: UserRecord, their_record: UserRecord) -> None:
+        """Checks everything that can change while waiting for the robber to confirm."""
+        if entry := self._recent_robs.get(user.id):
+            if ctx.now - entry.timestamp < timedelta(minutes=5):
+                raise BadArgument('That user has recently been robbed, let\'s give them a break.')
+
+        if ctx.bot.transaction_locks.setdefault(user.id, LockWithReason()).locked():
+            raise BadArgument(f'{user.name} is currently being robbed, lmao')
+
+        if their_record.wallet < 500:
+            raise BadArgument(
+                f"The person you're trying to rob is pretty poor, try robbing people with more than {Emojis.coin} 500 next time.",
+            )
+
+        if record.wallet < 500:
+            raise BadArgument(f'You must have {Emojis.coin} 500 in your wallet in order to rob someone.')
+
     @command(aliases={'steal', 'ripoff'}, hybrid=True, with_app_command=False)
+    @commands.guild_only()
     @simple_cooldown(1, 300)
     @user_max_concurrency(1)
     @lock_transactions
@@ -1338,30 +1409,12 @@ class Profit(Cog):
             yield 'Robbing in threads is disabled as of this moment.', BAD_ARGUMENT
             return
 
-        if entry := self._recent_robs.get(user.id):
-            if ctx.now - entry.timestamp < timedelta(minutes=5):
-                yield 'That user has recently been robbed, let\'s give them a break.', BAD_ARGUMENT
-                return
-
-        lock = ctx.bot.transaction_locks.setdefault(user.id, LockWithReason())
-
-        if lock.locked():
-            yield f'{user.name} is currently being robbed, lmao', BAD_ARGUMENT
-            return
-
+        record = await ctx.db.get_user_record(ctx.author.id)
         their_record = await ctx.db.get_user_record(user.id)
-
-        if their_record.wallet < 500:
-            yield f"The person you're trying to rob is pretty poor, try robbing people with more than {Emojis.coin} 500 next time.", BAD_ARGUMENT
-            return
+        self._check_robbable(ctx, user, record, their_record)
 
         if their_record.level < 5:
             yield 'You cannot rob people under level 5, that\'s just cruel.', BAD_ARGUMENT
-            return
-
-        record = await ctx.db.get_user_record(ctx.author.id)
-        if record.wallet < 500:
-            yield f'You must have {Emojis.coin} 500 in your wallet in order to rob someone.', BAD_ARGUMENT
             return
 
         if record.level < 5:
@@ -1390,6 +1443,8 @@ class Profit(Cog):
             yield 'Looks like we won\'t rob today.', BAD_ARGUMENT
             return
 
+        self._check_robbable(ctx, user, record, their_record)
+        lock = ctx.bot.transaction_locks[user.id]
         async with lock.with_reason(
             f"Someone else ({ctx.author.mention}) is currently trying to rob you - view your notifications to find out more details!"
         ):
@@ -1405,8 +1460,7 @@ class Profit(Cog):
             their_pets = await their_record.pet_manager.wait()
             if bee := their_pets.get_active_pet(Pets.bee):
                 if random.random() < 0.02 + bee.level * 0.0025:
-                    fine = record.wallet * random.uniform(0.05, 0.2)
-                    await record.add(wallet=-fine)
+                    fine, _ = await charge_fine(record, lambda wallet: wallet * random.uniform(0.05, 0.2))
 
                     yield (
                         f'{Pets.bee.emoji} Ouch! You were stung by {user.name}\'s pet **bee**!\n'
@@ -1427,7 +1481,7 @@ class Profit(Cog):
                     f'{Items.padlock.emoji} {user.name} has a padlock active!\n'
                     f'You have a {Items.key.get_display_name(bold=True)} in your inventory, do you want to use it to potentially open the padlock?',
                     reference=ctx.message,
-                ):
+                ) and inventory.cached.quantity_of('key') > 0:
                     await inventory.add_item('key', -1)
                     if random.random() < 0.25:
                         padlock_worked = False
@@ -1441,18 +1495,16 @@ class Profit(Cog):
                         yield f'{Items.padlock.emoji} Failed to unlock {user.name}\'s padlock! (You also consumed your key)', REPLY
 
             if padlock_worked:
-                fine_percent = random.uniform(.05, .25)
-                fine = max(500, round(record.wallet * fine_percent))
-
-                fine_percent = fine / record.wallet
+                fine, fine_percent = await charge_fine(
+                    record, lambda wallet: max(500, wallet * random.uniform(.05, .25)),
+                )
+                await their_record.update(padlock_active=False)
                 yield (
                     f'{Items.padlock.emoji} {user.name} had a padlock active. '
                     f'You were instantly caught trying to get rid of the padlock and you pay a fine of {Emojis.coin} '
                     f'**{fine:,}** ({fine_percent:.1%} of your wallet).',
                     EDIT,
                 )
-                await record.add(wallet=-fine)
-                await their_record.update(padlock_active=False)
 
                 await notify(NotificationData.RobFailure(
                     user_id=ctx.author.id, guild_name=ctx.guild.name, reason=RobFailReason.padlock_active,
@@ -1480,17 +1532,15 @@ class Profit(Cog):
             try:
                 await asyncio.wait_for(view.wait(), timeout=20)
             except asyncio.TimeoutError:
-                fine_percent = random.uniform(.1, .5)
-                fine = max(500, round(record.wallet * fine_percent))
-
-                fine_percent = fine / record.wallet
+                fine, fine_percent = await charge_fine(
+                    record, lambda wallet: max(500, wallet * random.uniform(.1, .5)),
+                )
                 yield (
                     'Looks like you took too long to enter in the combination. '
                     f'You were caught trying to break into {user.name}\'s wallet and you pay a fine of '
                     f'{Emojis.coin} **{fine:,}** ({fine_percent:.1%} of your wallet).',
                     REPLY,
                 )
-                await record.add(wallet=-fine)
 
                 await notify(NotificationData.RobFailure(
                     user_id=ctx.author.id, guild_name=ctx.guild.name, reason=RobFailReason.code_failure,
@@ -1498,29 +1548,25 @@ class Profit(Cog):
                 return
 
             if view.caught:
-                fine_percent = random.uniform(.2, .6)
-                fine = max(500, round(record.wallet * fine_percent))
-
-                fine_percent = fine / record.wallet
+                fine, fine_percent = await charge_fine(
+                    record, lambda wallet: max(500, wallet * random.uniform(.2, .6)),
+                )
                 yield (
                     f'{user.name} caught you trying to break into their wallet and immediately call the cops on you. '
                     f'You pay a fine of {Emojis.coin} **{fine:,}** ({fine_percent:.1%} of your wallet).',
                     REPLY,
                 )
-                await record.add(wallet=-fine)
                 return  # Don't notify here since that person MUST have been present
 
             if str(code) != view.entered:
-                fine_percent = random.uniform(.1, .5)
-                fine = max(500, round(record.wallet * fine_percent))
-
-                fine_percent = fine / record.wallet
+                fine, fine_percent = await charge_fine(
+                    record, lambda wallet: max(500, wallet * random.uniform(.1, .5)),
+                )
                 yield (
                     f'You entered in the wrong combination. '
                     f'The police are alerted about your attempt and you pay a fine of {Emojis.coin} **{fine:,}** ({fine_percent:.1%} of your wallet).',
                     REPLY,
                 )
-                await record.add(wallet=-fine)
 
                 await notify(NotificationData.RobFailure(
                     user_id=ctx.author.id, guild_name=ctx.guild.name, reason=RobFailReason.code_failure,
@@ -1534,31 +1580,34 @@ class Profit(Cog):
 
             if random.random() < success_chance:
                 quests = await record.quest_manager.wait()
-                payout_percent = min(
-                    random.uniform(.3, .8) + min(skills.points_in('robbery') * .02, .5),
-                    record.wallet * 3 / their_record.wallet,
-                    1,
-                )
-                payout = round(their_record.wallet * payout_percent)
+                async with ctx.db.transaction(record, their_record) as conn:
+                    wallets = await lock_wallets(conn, record, their_record)
+                    their_wallet = wallets[their_record.user_id]
+                    payout_percent = min(
+                        random.uniform(.3, .8) + min(skills.points_in('robbery') * .02, .5),
+                        wallets[record.user_id] * 3 / their_wallet if their_wallet else 0,
+                        1,
+                    )
+                    payout = round(their_wallet * payout_percent)
 
-                await record.add(wallet=payout)
-                await their_record.add(wallet=-payout)
+                    await their_record.add(wallet=-payout, connection=conn)
+                    await record.add(wallet=payout, connection=conn)
+
+                    if quest := quests.get_active_quest(QuestTemplates.rob_coins):
+                        await quest.add_progress(payout, connection=conn)
+                    if quest := quests.get_active_quest(QuestTemplates.rob_successes):
+                        await quest.add_progress(1, connection=conn)
+
+                self.store_rob(ctx, user, payout)
+                await notify(NotificationData.RobSuccess(
+                    user_id=ctx.author.id, guild_name=ctx.guild.name, percent=payout_percent, amount=payout,
+                ))
 
                 yield (
                     f"**SUCCESS!** You stole {Emojis.coin} **{payout:,}** ({payout_percent:.1%}) from {user.name}'s wallet.\n"
                     f"You now have {Emojis.coin} **{record.wallet:,}**.",
                     REPLY,
                 )
-
-                self.store_rob(ctx, user, payout)
-
-                await notify(NotificationData.RobSuccess(
-                    user_id=ctx.author.id, guild_name=ctx.guild.name, percent=payout_percent, amount=payout,
-                ))
-                if quest := quests.get_active_quest(QuestTemplates.rob_coins):
-                    await quest.add_progress(payout)
-                if quest := quests.get_active_quest(QuestTemplates.rob_successes):
-                    await quest.add_progress(1)
                 return
 
             if random.random() < death_chance:
@@ -1575,18 +1624,15 @@ class Profit(Cog):
                 return
 
             # highest fines are here
-            fine_percent = random.uniform(.2, .7)
-            fine = max(500, round(record.wallet * fine_percent))
-
-            fine_percent = fine / record.wallet
+            fine, fine_percent = await charge_fine(
+                record, lambda wallet: max(500, wallet * random.uniform(.2, .7)), recipient=their_record,
+            )
             yield (
                 f'While so stealthily trying to rob {user.name}, you are spotted by police, '
                 f'who force you to pay a fine of {Emojis.coin} **{fine:,}** '
                 f'({fine_percent:.1%} of your wallet) to {user.name}.',
                 REPLY,
             )
-            await record.add(wallet=-fine)
-            await their_record.add(wallet=fine)
 
             await notify(NotificationData.RobFailure(
                 user_id=ctx.author.id, guild_name=ctx.guild.name, reason=RobFailReason.spotted_by_police,
@@ -1596,6 +1642,7 @@ class Profit(Cog):
 
     @rob.define_app_command()
     @app_commands.describe(victim='The victim of your robbery.')
+    @app_commands.guild_only()
     @app_commands.allowed_installs(guilds=True, users=False)
     async def rob_app_command(self, ctx: HybridContext, victim: discord.Member) -> None:
         await ctx.invoke(ctx.command, user=victim)  # type: ignore
@@ -1677,19 +1724,25 @@ class ChopView(UserView):
 
 
 class TriviaButton(discord.ui.Button['TriviaView']):
-    async def callback(self, interaction: TypedInteraction) -> None:
-        self.view.choice = self.label
+    def __init__(self, answer: str, *, style: discord.ButtonStyle) -> None:
+        super().__init__(label=cutoff(answer, 80, exact=True), style=style)
+        self.answer: str = answer  # labels can only be 80 characters long
 
-        color = Colors.success if self.view.correct == self.label else Colors.error
+    async def callback(self, interaction: TypedInteraction) -> None:
+        if self.view.choice is not None:
+            return await interaction.response.defer()
+        self.view.choice = self.answer
+
+        color = Colors.success if self.view.correct == self.answer else Colors.error
         self.view.embed.colour = color
 
         for button in self.view.children:
-            assert isinstance(button, discord.ui.Button)
+            assert isinstance(button, TriviaButton)
 
-            if button.label == self.view.correct:
+            if button.answer == self.view.correct:
                 button.style = discord.ButtonStyle.success
 
-            elif button.label == self.label:
+            elif button is self:
                 button.style = discord.ButtonStyle.danger
 
             else:
@@ -1697,9 +1750,10 @@ class TriviaButton(discord.ui.Button['TriviaView']):
 
             button.disabled = True
 
-        await interaction.response.edit_message(embed=self.view.embed, view=self.view)
-
-        self.view.stop()
+        try:
+            await interaction.response.edit_message(embed=self.view.embed, view=self.view)
+        finally:
+            self.view.stop()
 
 
 class TriviaView(UserView):
@@ -1707,11 +1761,11 @@ class TriviaView(UserView):
         super().__init__(ctx.author, timeout=15)
 
         if question.type == 'boolean':
-            self.add_item(TriviaButton(label='True', style=discord.ButtonStyle.success))
-            self.add_item(TriviaButton(label='False', style=discord.ButtonStyle.danger))
+            self.add_item(TriviaButton('True', style=discord.ButtonStyle.success))
+            self.add_item(TriviaButton('False', style=discord.ButtonStyle.danger))
         else:
             for answer in question.answers:
-                self.add_item(TriviaButton(label=cutoff(answer, 80), style=discord.ButtonStyle.primary))
+                self.add_item(TriviaButton(answer, style=discord.ButtonStyle.primary))
 
         self.embed: discord.Embed = embed
         self.correct: str = question.correct_answer
@@ -1805,6 +1859,9 @@ class FishingButton(discord.ui.Button['FishingView']):
         self.fish: Item = fish
 
     async def callback(self, interaction: TypedInteraction) -> None:
+        if self.view.is_finished():  # Prizes were already given
+            return
+
         if self.fish is not self.view.current:
             self.view.stop()
             for button in self.view.children:
@@ -1974,11 +2031,11 @@ class FishingView(UserView):
                 # bare hands? 75% chance they survive and pay medical fees. 25% chance they die
                 if not self.tool or random.random() < 0.2:
                     if random.random() < 0.75:
-                        debt = max(
-                            random.randint(500, 2500), int(self.record.wallet * random.uniform(0.05, 0.3)),
+                        debt, _ = await charge_fine(
+                            self.record,
+                            lambda wallet: max(random.randint(500, 2500), int(wallet * random.uniform(0.05, 0.3))),
                         )
                         text = f'The fish defeats you and bites your hand! You paid {Emojis.coin} **{debt:,}** in medical fees.'
-                        await self.record.add(wallet=-debt)
                     else:
                         text = f'The fish defeats you and bites your head off! You died.'
                         await self.record.make_dead(reason='A fish bit your hand off')
@@ -2018,7 +2075,10 @@ class FishingView(UserView):
         if not self.previously_used_bait:
             return
 
-        await self.record.inventory_manager.add_item(Items.fish_bait, -1)
+        try:
+            await self.record.inventory_manager.add_item(Items.fish_bait, -1)
+        except InsufficientItems:  # They could have sold it while fishing, but that shouldn't end the session
+            self.previously_used_bait = False
 
     def make_embed(self) -> discord.Embed:
         ctx = self.ctx
@@ -2089,6 +2149,9 @@ class FishingView(UserView):
 
     @discord.ui.button(label='Quit Fishing', style=discord.ButtonStyle.danger)
     async def quit_fishing(self, interaction: TypedInteraction, _button: discord.ui.Button) -> None:
+        if self.is_finished():  # Prizes were already given
+            return
+
         self.stop()
         self.embed_color = Colors.success
 
@@ -2120,6 +2183,14 @@ class DivingView(UserView):
         self._profit: int = 0
         self._multipliers_applied: bool = False
         self._items: defaultdict[Item, int] = defaultdict(int)
+
+    async def interaction_check(self, interaction: TypedInteraction) -> bool:
+        if not await super().interaction_check(interaction):
+            return False
+        if self.is_finished():
+            await interaction.response.send_message('This dive has already ended.', ephemeral=True)
+            return False
+        return True
 
     def make_embed(self, *, message: str | None = None, error: bool = False, emoji: str = '\u23ec') -> discord.Embed:
         embed = discord.Embed(color=Colors.warning, timestamp=self.ctx.now)
@@ -2247,12 +2318,13 @@ class DivingView(UserView):
 
     @discord.ui.button(label='Surface', style=discord.ButtonStyle.success, emoji='\u23eb')
     async def surface(self, interaction: TypedInteraction, button: discord.ui.Button):
-        self._profit = await self.record.add_coins(self._profit, ctx=self.ctx)
-        self._multipliers_applied = True
+        self.stop()  # This has to be done first, or else clicking this twice would give everything twice
 
-        async with self.record.db.acquire() as conn:
+        async with self.record.db.transaction(self.record) as conn:
+            self._profit = await self.record.add_coins(self._profit, ctx=self.ctx, connection=conn)
             for item, quantity in self._items.items():
                 await self.record.inventory_manager.add_item(item, quantity, connection=conn)
+        self._multipliers_applied = True
 
         embed = self.make_embed(
             message='You come back up to the surface safely. Your dive was successful!',
@@ -2260,7 +2332,6 @@ class DivingView(UserView):
         )
         embed.colour = Colors.success
 
-        self.stop()
         for button in self.children:
             button.disabled = True
 
@@ -2332,15 +2403,24 @@ class RerollQuestButton(discord.ui.Button['QuestsView']):
                 ephemeral=True,
             )
 
-        async with self.container.ctx.db.acquire() as conn:
+        # This message could be outdated
+        if not self.quest.is_active or not self.price and self.view.record.quest_rerolls_remaining <= 0:
+            return await interaction.response.send_message(
+                'This quest cannot be rerolled anymore. Open your quests again to see your current ones.',
+                ephemeral=True,
+            )
+
+        record = self.view.record
+        async with self.container.ctx.db.transaction(record) as conn:
+            if self.price:
+                await self.price.charge(record, connection=conn)
+            else:
+                await record.add(quest_rerolls_remaining=-1, connection=conn)
+                await record.update(last_quest_reroll_update=discord.utils.utcnow(), connection=conn)
             await self.quest.delete(connection=conn)
 
-            if self.price:
-                self.container.quests._pending_rerolls[self.slot] = self.quest.reroll_number + 1
-                await self.price.charge(self.view.record, connection=conn)
-            else:
-                await self.view.record.add(quest_rerolls_remaining=-1, connection=conn)
-                await self.view.record.update(last_quest_reroll_update=discord.utils.utcnow(), connection=conn)
+        if self.price:
+            self.container.quests._pending_rerolls[self.slot] = self.quest.reroll_number + 1
 
         await self.container.update()
         await interaction.response.edit_message(view=self.view)

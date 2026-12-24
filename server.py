@@ -131,7 +131,7 @@ async def update_access_token(session: ClientSession, *, data: dict) -> web.Resp
 
     response = await ipc.request(
         'oauth_token_update',
-        user_id=authorization['user']['id'],
+        user_id=int(authorization['user']['id']),
         email=authorization['user'].get('email'),
         access_token=data,
     )
