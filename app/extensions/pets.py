@@ -959,6 +959,7 @@ class FeedView(UserView):
         )
         self.index: int = 0
         self._color = Colors.primary
+        self._feed_lock: asyncio.Lock = asyncio.Lock()
 
         self._equipped_pets = equipped_pets = [pet for pet in self.pets.cached.values() if pet.equipped]
         if self.pets.equipped_count <= 1:
@@ -1075,7 +1076,18 @@ class FeedView(UserView):
         await interaction.response.send_modal(SearchItemModal(self))
 
     async def do_feed(self, interaction: TypedInteraction, quantity: int) -> None:
+        # Clicking twice quickly must not waste food on a pet which the first click already filled up
+        async with self._feed_lock:
+            await self._do_feed(interaction, quantity)
+
+    async def _do_feed(self, interaction: TypedInteraction, quantity: int) -> None:
         quests = await self.record.quest_manager.wait()
+        quantity = min(quantity, self.max)
+        if quantity < 1:
+            self.update_view()
+            await interaction.response.edit_message(embeds=self.make_embeds(), view=self)
+            return
+
         async with self.ctx.db.acquire() as conn:
             await self.inventory.add_item(self.current_item, -quantity, connection=conn)
             energy = min(self.current_item.energy * quantity, self.entry.max_energy - self.entry.energy)
@@ -1107,7 +1119,7 @@ class FeedView(UserView):
                 f'\n{Emojis.Expansion.standalone} \U0001f52e **LEVEL UP!** **{previous_level}** {Emojis.arrow} **{new_level}**'
                 if new_level > previous_level
                 else (
-                    f' {Emojis.arrow} {self.entry.exp:,}/{self.entry.total_exp:,} XP'
+                    f' {Emojis.arrow} {self.entry.exp:,}/{self.entry.exp_requirement:,} XP'
                     if exp > 0 else ''
                 )
             ),
