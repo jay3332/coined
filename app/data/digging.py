@@ -266,7 +266,7 @@ class Biomes:
         name='Desert',
         emoji='\U0001f3dc\ufe0f',
         description='Hot and dry but full of treasures',
-        unlock_requirements=UnlockRequirements(level=10, coins=500_000),
+        unlock_requirements=UnlockRequirements(level=10, coins=300_000),
         entry_price=1_000,
         layers=[
             Layer(
