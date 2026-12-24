@@ -5,7 +5,6 @@ import datetime
 import random
 import time
 from math import ceil
-from textwrap import shorten
 from typing import Any, Final, Iterator, TYPE_CHECKING, cast
 
 import aiohttp
@@ -35,7 +34,7 @@ from app.util.common import (
 )
 from app.util.converters import get_amount, try_query_item
 from app.util.pagination import NavigableItem, NavigationRow
-from app.util.views import StaticCommandButton, UserLayoutView, UserView, _user_view_on_error
+from app.util.views import StaticCommandButton, UserView
 from config import Colors, Emojis
 
 if TYPE_CHECKING:
@@ -469,7 +468,7 @@ class PetsCog(Cog, name='Pets'):
         if not entry.equipped:
             return f'Your **{pet.display}** is not equipped.', BAD_ARGUMENT  # type: ignore
         view = FeedView(ctx, record, entry)
-        return view, REPLY
+        return *view.make_embeds(), view, REPLY
 
     @pets_info.autocomplete('pet')
     @pets_equip.autocomplete('pet')
@@ -861,60 +860,74 @@ def _format_entry(entry: PetRecord) -> str:
     )
 
 
-class SearchFoodModal(ui.Modal, title='Find Food'):
-    item = ui.TextInput(
+class FeedPetButton(discord.ui.Button['FeedView']):
+    def __init__(self, entry: PetRecord) -> None:
+        super().__init__(emoji=entry.pet.emoji, style=discord.ButtonStyle.secondary, row=0, label=entry.pet.name)
+        self.entry = entry
+
+    async def callback(self, interaction: TypedInteraction) -> None:
+        view = self.view  # Removing this item from the view would unset it
+        if view.entry == self.entry:
+            return await interaction.response.defer()
+
+        view.entry = self.entry
+        view.update_view()
+        await interaction.response.edit_message(embeds=view.make_embeds(), view=view)
+
+
+class SearchItemModal(discord.ui.Modal):
+    item = discord.ui.TextInput(
         label='Which item do you want to feed to your pet?',
         placeholder='Enter an item name... (e.g. "fish")',
         min_length=2,
         max_length=32,
+        required=True,
     )
 
     def __init__(self, parent: FeedView) -> None:
-        super().__init__(timeout=60)
-        self.parent: FeedView = parent
+        super().__init__(title='Feed Item')
+        self.parent = parent
 
-    async def on_submit(self, interaction: TypedInteraction, /) -> None:
-        item = try_query_item(self.item.value)
-        if item is None:
-            raise BadArgument(f'Could not find an item named "{self.item.value}".')
-        if not item.energy:
-            raise BadArgument(f'{item.display_name} is not a feedable item.')
-        if not self.parent.quantity_of(item):
-            raise BadArgument(f'You don\'t have any {item.get_display_name(plural=True)}.')
+    async def on_submit(self, interaction: TypedInteraction, /) -> Any:
+        if item := try_query_item(self.item.value):
+            # use linear search instead of binary search in case item quantities change, which would change the sort key
+            try:
+                self.parent.index = self.parent.items.index(item)
+            except ValueError:
+                return await interaction.response.send_message(
+                    f'{item.display_name} is not a feedable item.', ephemeral=True,
+                )
+            self.parent.update_view()
+            return await interaction.response.edit_message(embeds=self.parent.make_embeds(), view=self.parent)
 
-        self.parent.item = item
-        await self.parent.refresh(interaction)
-
-    async def on_error(self, interaction: TypedInteraction, error: Exception, /) -> None:
-        if not await _user_view_on_error(interaction, error):
-            await super().on_error(interaction, error)
+        await interaction.response.send_message(
+            f'Could not find an item named "{self.item.value}".', ephemeral=True,
+        )
 
 
-class FeedCustomModal(ui.Modal):
-    quantity = ui.TextInput(
-        label='How many do you want to feed?',
+class FeedCustomModal(discord.ui.Modal):
+    quantity = discord.ui.TextInput(
+        label='How many of this item do you want to feed?',
         placeholder='Enter a quantity, e.g. a number like "5" or "half"...',
-        max_length=12,
+        min_length=1,
+        max_length=7,
+        required=True,
     )
 
     def __init__(self, parent: FeedView) -> None:
-        super().__init__(timeout=60, title=f'Feed {parent.item.name}'[:45])
-        self.parent: FeedView = parent
-        # The selected item might change while this is open
-        self.item: Item = parent.item
+        super().__init__(timeout=60, title='Feed Item')
+        self.parent = parent
 
     async def on_submit(self, interaction: TypedInteraction, /) -> None:
-        item = self.item
-        owned = self.parent.quantity_of(item)
-        maximum = self.parent.max_of(item)
-        if owned and not maximum:
-            raise BadArgument(f'Your **{self.parent.entry.pet.display}** is already full.')
+        max = self.parent.max
+        item = self.parent.current_item
+        owned = self.parent.inventory.cached.quantity_of(item)
         try:
-            quantity = get_amount(owned, 1, maximum, self.quantity.value)
+            quantity = get_amount(owned, 1, max, self.quantity.value)
         except converters.PastMinimum:
             raise BadArgument(f'You must feed at least one {item.display_name}.')
         except converters.ZeroQuantity:
-            raise BadArgument(f'You don\'t have any {item.get_display_name(plural=True)} anymore.')
+            raise BadArgument(f"You don't have any {item.get_display_name(plural=True)} item anymore.")
         except converters.NotAnInteger:
             raise BadArgument(
                 f'Invalid quantity {self.quantity.value!r}. Make sure you pass in a positive integer.',
@@ -924,230 +937,194 @@ class FeedCustomModal(ui.Modal):
         except ZeroDivisionError:
             raise BadArgument('Very funny, division by 0.')
 
-        await self.parent.do_feed(interaction, item, quantity)
-
-    async def on_error(self, interaction: TypedInteraction, error: Exception, /) -> None:
-        if not await _user_view_on_error(interaction, error):
-            await super().on_error(interaction, error)
+        await self.parent.do_feed(interaction, quantity)
 
 
-class FeedPetSelect(ui.Select['FeedView']):
-    def __init__(self, view: FeedView) -> None:
-        super().__init__(placeholder='Select a pet to feed', options=[
-            discord.SelectOption(
-                label=entry.pet.name,
-                description=(
-                    'Full' if entry.energy >= entry.max_energy else f'{entry.energy:,}/{entry.max_energy:,} Energy'
-                ),
-                value=entry.pet.key,
-                emoji=entry.pet.emoji,
-                default=entry is view.entry,
-            )
-            for entry in view.choices[:25]
-        ])
-
-    async def callback(self, interaction: TypedInteraction) -> None:
-        self.view.entry = next(entry for entry in self.view.choices if entry.pet.key == self.values[0])
-        await self.view.refresh(interaction)
-
-
-class FeedItemSelect(ui.Select['FeedView']):
-    def __init__(self, view: FeedView, foods: list[Item]) -> None:
-        shown = foods[:25]
-        if view.item not in shown:  # it was found through the search
-            shown[-1] = view.item
-
-        super().__init__(placeholder='Select a food', options=[
-            discord.SelectOption(
-                label=item.name,
-                description=f'+{item.energy:,} Energy each \u2022 {view.quantity_of(item):,} owned',
-                value=item.key,
-                emoji=item.emoji,
-                default=item == view.item,
-            )
-            for item in shown
-        ])
-
-    async def callback(self, interaction: TypedInteraction) -> None:
-        self.view.item = get_by_key(Items, self.values[0])
-        await self.view.refresh(interaction)
-
-
-class FeedActionRow(ui.ActionRow['FeedView']):
-    def __init__(self, view: FeedView, *, searchable: bool) -> None:
-        super().__init__()
-        maximum = view.max_of(view.item)
-        self.feed_one.disabled = maximum < 1
-        self.feed_max.disabled = self.feed_custom.disabled = maximum <= 1
-        if maximum > 1:
-            self.feed_max.label = f'Feed Max ({maximum:,})'
-        if not searchable:
-            self.remove_item(self.search)
-
-    @ui.button(label='Feed One', emoji=Emojis.bolt, style=discord.ButtonStyle.primary)
-    async def feed_one(self, interaction: TypedInteraction, _) -> None:
-        await self.view.do_feed(interaction, self.view.item, 1)
-
-    @ui.button(label='Feed Max', emoji=Emojis.max_bolt, style=discord.ButtonStyle.primary)
-    async def feed_max(self, interaction: TypedInteraction, _) -> None:
-        await self.view.do_feed(interaction, self.view.item, self.view.max_of(self.view.item))
-
-    @ui.button(label='Custom', style=discord.ButtonStyle.secondary)
-    async def feed_custom(self, interaction: TypedInteraction, _) -> None:
-        await interaction.response.send_modal(FeedCustomModal(self.view))
-
-    @ui.button(emoji='\U0001f50e', style=discord.ButtonStyle.secondary)
-    async def search(self, interaction: TypedInteraction, _) -> None:
-        await interaction.response.send_modal(SearchFoodModal(self.view))
-
-
-class FeedView(UserLayoutView):
-    """The pet is at the top and the food is at the bottom, each directly above the controls which change it."""
-
+class FeedView(UserView):
     def __init__(self, ctx: Context, record: UserRecord, entry: PetRecord) -> None:
-        super().__init__(ctx.author, timeout=120)
-        self.ctx: Context = ctx
+        super().__init__(ctx.author, timeout=60)
+        self.ctx = ctx
         self.record: UserRecord = record
         self.inventory = record.inventory_manager
+        self.pets = record.pet_manager
         self.entry: PetRecord = entry
-        self._feed_lock: asyncio.Lock = asyncio.Lock()
-
-        self.choices: list[PetRecord] = [pet for pet in record.pet_manager.cached.values() if pet.equipped]
-        self._foods: list[Item] = sorted(
+        self.items: list[Item] = sorted(
             (item for item in Items.all() if item.energy),
-            key=lambda item: (-item.rarity.value, self.quantity_of(item) * item.energy),
+            key=lambda item: (
+                (quantity := self.inventory.cached.quantity_of(item)) > 0,
+                -item.rarity.value,
+                quantity * item.energy,
+            ),
             reverse=True,
         )
-        self.item: Item | None = next(iter(self.owned_foods), None)
-        self.update()
+        self.index: int = 0
+        self._color = Colors.primary
 
-    def quantity_of(self, item: Item) -> int:
-        return self.inventory.cached.quantity_of(item)
+        self._equipped_pets = equipped_pets = [pet for pet in self.pets.cached.values() if pet.equipped]
+        if self.pets.equipped_count <= 1:
+            self.remove_item(self.select_pet)  # type: ignore
+        elif self.pets.equipped_count < 3:
+            self.remove_item(self.select_pet)  # type: ignore
+            for entry in equipped_pets:
+                self.add_item(FeedPetButton(entry))
+
+        self.update_view()
 
     @property
-    def owned_foods(self) -> list[Item]:
-        return [item for item in self._foods if self.quantity_of(item) > 0]
+    def current_item(self) -> Item:
+        return self.items[self.index % len(self.items)]
 
-    def max_of(self, item: Item) -> int:
-        """How many of this item the pet can eat before it is full, limited by how many are owned."""
-        missing = max(0, self.entry.max_energy - self.entry.energy)
-        return min(ceil(missing / item.energy), self.quantity_of(item))
-
-    async def refresh(self, interaction: TypedInteraction) -> None:
-        self.update()
-        await interaction.response.edit_message(view=self)
-
-    def _pet_text(self) -> str:
-        entry = self.entry
-        energy = entry.energy
-        ratio = energy / entry.max_energy
-        if energy >= entry.max_energy:
-            status = 'All full!'
-        elif energy > 0:
-            status = f'Runs out {format_dt(entry.exhausts_at, "R")}'
-        else:
-            status = 'Out of energy'
-
-        return (
-            f'### Feeding {entry.pet.name}\n'
-            f'{Emojis.bolt} **{energy:,}**/{entry.max_energy:,} Energy\n'
-            f'{progress_bar(ratio, length=8)} {ratio:.0%}\n'
-            f'-# {status} \u2022 Level {entry.level:,}'
+    @property
+    def max(self) -> int:
+        energy_needed = self.entry.max_energy - self.entry.energy
+        return min(
+            ceil(energy_needed / self.current_item.energy),
+            self.inventory.cached.quantity_of(self.current_item),
         )
 
-    def _item_text(self) -> str:
-        item = self.item
-        quantity = self.quantity_of(item)
-        maximum = self.max_of(item)
+    def update_view(self) -> None:
+        it: discord.ui.Select = self.select_pet  # type: ignore
+        it.options = [
+            discord.SelectOption(
+                label=entry.pet.name,
+                description=f'{entry.energy:,}/{entry.max_energy:,} Energy',
+                value=entry.pet.key,
+                emoji=entry.pet.emoji,
+                default=entry == self.entry,
+            )
+            for entry in self._equipped_pets
+        ]
 
-        brief = shorten(item.brief, 160, placeholder='\u2026')
-        text = (
-            f'### {item.name}\n-# {brief}\n'
-            f'{Emojis.bolt} **+{item.energy:,}** each \u2022 **{quantity:,}** owned'
+        for child in self.children:
+            if isinstance(child, FeedPetButton):
+                selected = child.entry == self.entry
+                child.style = discord.ButtonStyle.primary if selected else discord.ButtonStyle.secondary
+                child.label = child.entry.pet.name
+
+                if child.entry.energy >= child.entry.max_energy:
+                    child.label += ' [FULL]'
+                    child.disabled = True
+
+        next_item = self.items[(self.index + 1) % len(self.items)]
+        self.next.emoji = next_item.emoji
+        self.next.label = f'Next ({next_item.name})'
+
+        max = self.max
+        self.feed_one.disabled = max <= 0
+        self.feed_max.disabled = single = max <= 1
+        self.feed_custom.disabled = single
+        self.feed_max.label = f'Feed Max ({max:,})' if max > 1 else 'Feed Max'
+
+    def make_embeds(self) -> list[discord.Embed]:
+        pet_embed = discord.Embed(color=self._color)
+        pet_embed.set_author(name=f'{self.ctx.author.name}: Feeding', icon_url=self.ctx.author.avatar)
+        pet_embed.set_thumbnail(url=image_url_from_emoji(str(self.entry.pet.emoji)))
+        pet_embed.description = (
+            f'You are feeding your **{self.entry.pet.display}**.\n'
+            'Use the buttons below to find food to feed your pet.'
         )
-        if maximum > 1:
-            energy = min(self.entry.max_energy, self.entry.energy + maximum * item.energy)
-            text += f'\n{Emojis.max_bolt} **{maximum:,}** {Emojis.arrow} {energy:,}/{self.entry.max_energy:,} Energy'
-        return text
+        ratio = self.entry.energy / self.entry.max_energy
+        pet_embed.add_field(
+            name=(
+                f'{Emojis.bolt} {self.entry.energy:,}/{self.entry.max_energy:,} Energy'
+                + (
+                    f' (Runs out {format_dt(self.entry.exhausts_at, "R")})'
+                    if self.entry.energy > 0 else ''
+                )
+            ),
+            value=f'{progress_bar(ratio, length=8)}  {ratio:.1%}',
+        )
 
-    def update(self) -> None:
-        self.clear_items()
-        foods = self.owned_foods
-        if self.item is None or not self.quantity_of(self.item):  # the last one was just eaten
-            self.item = foods[0] if foods else None
+        quantity = self.inventory.cached.quantity_of(self.current_item)
+        item_embed = discord.Embed(color=self._color, timestamp=self.ctx.now, title=self.current_item.display_name)
+        item_embed.set_thumbnail(url=image_url_from_emoji(str(self.current_item.emoji)))
+        item_embed.description = self.current_item.brief
+        item_embed.add_field(
+            name='Energy',
+            value=(
+                f'{Emojis.bolt} **+{self.current_item.energy:,}** each'
+                + (
+                    f'\n{Emojis.max_bolt} **+{self.current_item.energy * quantity:,}** total'
+                    if quantity > 1 else ''
+                )
+            ),
+        )
+        item_embed.add_field(name='Quantity', value=f'**{quantity:,}** owned in inventory')
+        return [pet_embed, item_embed]
 
-        full = self.entry.energy >= self.entry.max_energy
-        container: ui.Container[Any] = ui.Container(accent_colour=Colors.success if full else Colors.primary)
-        container.add_item(ui.Section(
-            self._pet_text(), accessory=ui.Thumbnail(image_url_from_emoji(str(self.entry.pet.emoji))),
-        ))
-        if len(self.choices) > 1:
-            container.add_item(ui.ActionRow(FeedPetSelect(self)))
-        container.add_item(ui.Separator(spacing=discord.SeparatorSpacing.large))
+    @discord.ui.select(placeholder='Select a pet to feed', row=0)
+    async def select_pet(self, interaction: TypedInteraction, select: discord.ui.Select) -> None:
+        self.entry = next(entry for pet, entry in self.pets.cached.items() if pet.key == select.values[0])
+        self.update_view()
+        await interaction.response.edit_message(embeds=self.make_embeds(), view=self)
 
-        if self.item is None:
-            container.add_item(ui.TextDisplay(
-                '### No food left\n'
-                'You don\'t have anything to feed your pet. Fish, worms and crops are all great food!'
-            ))
-        else:
-            container.add_item(ui.Section(
-                self._item_text(), accessory=ui.Thumbnail(image_url_from_emoji(str(self.item.emoji))),
-            ))
-            container.add_item(ui.ActionRow(FeedItemSelect(self, foods)))
-            container.add_item(FeedActionRow(self, searchable=len(foods) > 25))
-        self.add_item(container)
+    @discord.ui.button(label='Previous', emoji=Emojis.Arrows.previous, style=discord.ButtonStyle.secondary, row=1)
+    async def previous(self, interaction: TypedInteraction, _) -> None:
+        self.index -= 1
+        self.update_view()
+        await interaction.response.edit_message(embeds=self.make_embeds(), view=self)
 
-    async def do_feed(self, interaction: TypedInteraction, item: Item, quantity: int) -> None:
-        # Clicking twice quickly must not waste food on a pet which the first click already filled up
-        async with self._feed_lock:
-            await self._do_feed(interaction, item, quantity)
+    @discord.ui.button(label='Next', style=discord.ButtonStyle.secondary, row=1)
+    async def next(self, interaction: TypedInteraction, _) -> None:
+        self.index += 1
+        self.update_view()
+        await interaction.response.edit_message(embeds=self.make_embeds(), view=self)
 
-    async def _do_feed(self, interaction: TypedInteraction, item: Item, quantity: int) -> None:
-        entry = self.entry
+    @discord.ui.button(label='Change Item', emoji='\U0001f50e', style=discord.ButtonStyle.secondary, row=1)
+    async def change_item(self, interaction: TypedInteraction, _) -> None:
+        await interaction.response.send_modal(SearchItemModal(self))
+
+    async def do_feed(self, interaction: TypedInteraction, quantity: int) -> None:
         quests = await self.record.quest_manager.wait()
-        quantity = min(quantity, self.max_of(item))  # may have changed since the buttons were shown
-        if quantity < 1:
-            self.update()
-            await interaction.response.edit_message(view=self)
-            return
-
         async with self.ctx.db.acquire() as conn:
-            await self.inventory.add_item(item, -quantity, connection=conn)
-            energy = min(item.energy * quantity, entry.max_energy - entry.energy)
-            await entry.add_energy(energy, connection=conn)
+            await self.inventory.add_item(self.current_item, -quantity, connection=conn)
+            energy = min(self.current_item.energy * quantity, self.entry.max_energy - self.entry.energy)
+            await self.entry.add_energy(energy, connection=conn)
 
             # Give 1 XP for every 3 energy fed
             exp = energy // 3
-            previous_level = entry.level
+            previous_level = self.entry.level
             if random.random() < (energy / 3) % 1:
                 exp += 1
-            await entry.add(exp=exp, connection=conn)
-            new_level = entry.level
+            await self.entry.add(exp=exp, connection=conn)
+            new_level = self.entry.level
 
             if quest := quests.get_active_quest(QuestTemplates.feed_energy):
                 await quest.add_progress(energy, connection=conn)
             if quest := quests.get_active_quest(QuestTemplates.feed_worth_coins):
-                await quest.add_progress(item.sell * quantity, connection=conn)
+                await quest.add_progress(self.current_item.sell * quantity, connection=conn)
             if quest := quests.get_active_quest(QuestTemplates.feed_specific_item):
-                if item.key == quest.quest.extra:
+                if self.current_item.key == quest.quest.extra:
                     await quest.add_progress(quantity, connection=conn)
 
-        await self.refresh(interaction)
-        message = (
-            f'You fed your **{entry.pet.display}** {item.get_sentence_chunk(quantity)}.\n'
-            f'{Emojis.bolt} **+{energy:,}** {Emojis.arrow} {entry.energy:,} Energy'
+        self.update_view()
+        await interaction.response.edit_message(embeds=self.make_embeds(), view=self)
+        await interaction.followup.send(
+            f'You fed your **{self.entry.pet.display}** {self.current_item.get_sentence_chunk(quantity)}.\n'
+            f'{Emojis.bolt} **+{energy:,}** {Emojis.arrow} {self.entry.energy:,} Energy'
+            + (f'\n\u2728 **+{exp:,} XP**' if exp > 0 else '')
+            + (
+                f'\n{Emojis.Expansion.standalone} \U0001f52e **LEVEL UP!** **{previous_level}** {Emojis.arrow} **{new_level}**'
+                if new_level > previous_level
+                else (
+                    f' {Emojis.arrow} {self.entry.exp:,}/{self.entry.total_exp:,} XP'
+                    if exp > 0 else ''
+                )
+            ),
+            ephemeral=True
         )
-        if exp > 0:
-            message += f'\n\u2728 **+{exp:,} XP**'
-            if new_level == previous_level:
-                message += f' {Emojis.arrow} {entry.exp:,}/{entry.exp_requirement:,} XP'
-        if new_level > previous_level:
-            message += (
-                f'\n{Emojis.Expansion.standalone} \U0001f52e **LEVEL UP!** '
-                f'**{previous_level}** {Emojis.arrow} **{new_level}**'
-            )
-        await interaction.followup.send(message, ephemeral=True)
+
+    @discord.ui.button(label='Feed One', emoji=Emojis.bolt, style=discord.ButtonStyle.blurple, row=2)
+    async def feed_one(self, interaction: TypedInteraction, _) -> None:
+        await self.do_feed(interaction, 1)
+
+    @discord.ui.button(label='Feed Max', emoji=Emojis.max_bolt, style=discord.ButtonStyle.blurple, row=2)
+    async def feed_max(self, interaction: TypedInteraction, _) -> None:
+        await self.do_feed(interaction, self.max)
+
+    @discord.ui.button(label='Feed Custom', style=discord.ButtonStyle.blurple, row=2)
+    async def feed_custom(self, interaction: TypedInteraction, _) -> None:
+        await interaction.response.send_modal(FeedCustomModal(self))
 
 
 class PetsAllContainer(ui.Container, NavigableItem):
