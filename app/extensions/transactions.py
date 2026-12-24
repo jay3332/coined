@@ -731,6 +731,14 @@ class Transactions(Cog):
 
         return embed, view, REPLY
 
+    @command(aliases={'ex', 'orbexchange'}, hybrid=True)
+    @simple_cooldown(1, 5)
+    async def exchange(self, ctx: Context) -> CommandResponse:
+        """Buy orbs with your coins, or sell them for coins. There is a daily limit for both."""
+        from app.features.exchange import ExchangeView
+
+        return ExchangeView(ctx, await ctx.db.get_user_record(ctx.author.id)), REPLY
+
     @command(aliases={"store", "market", "sh", "iteminfo", "ii", "item"}, hybrid=True)
     @app_commands.describe(item='The item to view specific information on.')
     @simple_cooldown(4, 6)
@@ -1403,7 +1411,7 @@ class Transactions(Cog):
             entity = await transform_item_and_quantity(ctx, DROP, item, quantity)
         await ctx.invoke(ctx.command, entity=entity)
 
-    @command(aliases={'recipes', 'exchange', 'recipe', 'rc'}, hybrid=True)
+    @command(aliases={'recipes', 'recipe', 'rc'}, hybrid=True)
     @simple_cooldown(1, 4)
     async def craft(self, ctx: Context, *, recipe: query_recipe = None):
         """Craft items from your inventory to make new ones!"""

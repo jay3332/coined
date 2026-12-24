@@ -2605,6 +2605,9 @@ class UserRecord(BaseRecord):
     ALCOHOL_ACTIVE_DURATION = datetime.timedelta(hours=2)
     LEVELING_CURVE = CubicCurve.default()
 
+    ORB_BUY_PRICE = 3_500  # coins per orb
+    ORB_SELL_PRICE = 2_000
+
     def __init__(self, user_id: int, *, db: Database) -> None:
         self.db: Database = db
         self.user_id: int = user_id
@@ -2878,6 +2881,55 @@ class UserRecord(BaseRecord):
     @property
     def orbs(self) -> int:
         return self.data['orbs']
+
+    @property
+    def orb_exchange_limit(self) -> int:
+        """How many orbs can be bought per day. Just as many can be sold."""
+        return 100 + 50 * self.prestige
+
+    @property
+    def _exchanged_orbs_today(self) -> bool:
+        return self.data['orb_exchange_date'] == discord.utils.utcnow().date()
+
+    @property
+    def orbs_buyable_today(self) -> int:
+        return max(0, self.orb_exchange_limit - (self.data['orbs_bought'] if self._exchanged_orbs_today else 0))
+
+    @property
+    def orbs_sellable_today(self) -> int:
+        return max(0, self.orb_exchange_limit - (self.data['orbs_sold'] if self._exchanged_orbs_today else 0))
+
+    async def exchange_orbs(self, *, bought: int = 0, sold: int = 0) -> int:
+        """Buys orbs with coins, or sells orbs for coins. Returns the change in coins.
+
+        The limits are checked by the same query which moves the orbs, so they can't be bypassed by being quick.
+        """
+        coins = sold * self.ORB_SELL_PRICE - bought * self.ORB_BUY_PRICE
+        query = """
+                UPDATE users
+                SET wallet = wallet + $2,
+                    orbs = orbs + $3 - $4,
+                    orbs_bought = $3 + CASE WHEN orb_exchange_date = $5 THEN orbs_bought ELSE 0 END,
+                    orbs_sold = $4 + CASE WHEN orb_exchange_date = $5 THEN orbs_sold ELSE 0 END,
+                    orb_exchange_date = $5
+                WHERE user_id = $1
+                    AND $3 + CASE WHEN orb_exchange_date = $5 THEN orbs_bought ELSE 0 END <= $6
+                    AND $4 + CASE WHEN orb_exchange_date = $5 THEN orbs_sold ELSE 0 END <= $6
+                RETURNING *;
+                """
+        async with self.db.acquire() as conn:
+            try:
+                row = await conn.fetchrow(
+                    query, self.user_id, coins, bought, sold, discord.utils.utcnow().date(), self.orb_exchange_limit,
+                )
+            except asyncpg.CheckViolationError as exc:
+                raise InsufficientFunds from exc
+            if row is None:
+                raise BadArgument('That is more orbs than you can exchange today.')
+
+            self.data.update(row)
+            await self.update_history(connection=conn)
+        return coins
 
     @property
     def tickets(self) -> int:
