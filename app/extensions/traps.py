@@ -162,7 +162,7 @@ class TrapOffer(discord.ui.View):
             f'- If you say the word, you will lose {Emojis.coin} **{self.stake:,}**.\n'
             f'- If you don\'t say the word, you will win **{self.stake:,}**.\n'
             f'  If you send less than {MIN_MESSAGES} messages, nothing happens\n\n'
-            f'-# By accepting, {Emojis.coin} {self.stake:,} will be taken from {self.setter.name}\'s wallet.'
+            f'-# By accepting, {Emojis.coin} {self.stake:,} will be taken from both of your wallets until the trap ends.'
         ))
         embed.set_author(name=f'{self.setter.name} wants to set a word trap on you!')
         embed.set_footer(text='You can block all word traps with /settings set')
