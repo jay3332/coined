@@ -9,7 +9,7 @@ from asyncio import subprocess
 from collections import defaultdict, deque
 from datetime import datetime, time
 from io import BytesIO
-from typing import Any, ClassVar, Final, TYPE_CHECKING
+from typing import Any, Final, TYPE_CHECKING
 
 import discord
 import discord.gateway as gateway
@@ -245,7 +245,7 @@ class Bot(commands.Bot):
     tree: Tree
     transaction_locks: dict[int, LockWithReason]
 
-    INTENTS: Final[ClassVar[discord.Intents]] = discord.Intents(
+    INTENTS: Final[discord.Intents] = discord.Intents(
         messages=True,
         message_content=True,
         members=True,
@@ -258,7 +258,6 @@ class Bot(commands.Bot):
         super().__init__(
             command_prefix=self.__class__.resolve_command_prefix,  # type: ignore
             help_command=HelpCommand(),
-            update_application_commands_at_startup=True,
             description=description,
             case_insensitive=True,
             allowed_mentions=allowed_mentions,

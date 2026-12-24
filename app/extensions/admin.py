@@ -241,7 +241,7 @@ class Admin(Cog):
     async def dev_spawn(
         self,
         ctx: Context,
-        user: discord.User | None = None,
+        user: discord.User | discord.Object | None = None,
         *,
         entity: RichInteger | ItemAndQuantityConverter(BYPASS),
     ) -> CommandResponse:
@@ -252,12 +252,34 @@ class Admin(Cog):
         if isinstance(entity, int):
             verb, preposition = self._spawn_verb_prep(entity)
             await record.add(wallet=entity)
-            return f'{verb} {Emojis.coin} **{abs(entity):,}** {preposition} {user.mention}\'s wallet.', REPLY
+            return f'{verb} {Emojis.coin} **{abs(entity):,}** {preposition} {user}\'s wallet.', REPLY
 
         item, quantity = entity
         verb, preposition = self._spawn_verb_prep(quantity)
         await record.inventory_manager.add_item(item, quantity)
-        return f'{verb} {item.get_sentence_chunk(abs(quantity))} {preposition} {user.mention}\'s inventory.', REPLY
+        return f'{verb} {item.get_sentence_chunk(abs(quantity))} {preposition} {user}\'s inventory.', REPLY
+
+    @developer.command('addxp', aliases={'add-xp', 'xp', 'spawnxp'})
+    async def dev_add_xp(
+        self, ctx: Context, user: discord.User | discord.Object | None = None, *, xp: RichInteger
+    ) -> CommandResponse:
+        """Adds XP to a user."""
+        user = user or ctx.author
+        record = await ctx.db.get_user_record(user.id)
+
+        await record.add_exp(xp)
+        return f'Added **{xp:,} XP** to {user}.', REPLY
+
+    @developer.command('addorbs', aliases={'add-orbs', 'orbs', 'spawnorbs', 'spawn-orbs', 'orbs', 'orb'})
+    async def dev_add_orbs(
+        self, ctx: Context, user: discord.User | discord.Object | None = None, *, orbs: RichInteger
+    ) -> CommandResponse:
+        """Adds orbs to a user."""
+        user = user or ctx.author
+        record = await ctx.db.get_user_record(user.id)
+
+        await record.add(orbs=orbs)
+        return f'Added {Emojis.orb} **{orbs:,} orbs** to {user}.', REPLY
 
     @developer.command('add-partnership', aliases={'add-partner', 'partner', 'partnership', 'ps'})
     async def dev_add_partnership(self, ctx: Context, invite: discord.Invite, adjustment: int = 0) -> CommandResponse:

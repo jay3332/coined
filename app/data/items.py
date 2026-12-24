@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import numpy as np
 import random
 import warnings
 from collections import defaultdict
@@ -99,6 +100,8 @@ class CrateMetadata(NamedTuple):
     minimum: int
     maximum: int
     items: dict[Item, tuple[float, int, int]]
+    orbs_chance: float = 0.0
+    orbs_quantity: tuple[int, int] = (0, 0)
 
 
 class CropMetadata(NamedTuple):
@@ -563,7 +566,7 @@ class Items:
         await asyncio.sleep(random.uniform(2, 4))
         record = await ctx.db.get_user_record(ctx.author.id)
 
-        profit = sum(random.randint(1500, 3500) for _ in range(quantity))  # simulate random distribution
+        profit = np.sum(np.random.randint(1500, 3500, size=quantity)).astype(int)
         additional = int(profit * record.prestige * 0.2)
         await record.add(max_bank=profit + additional)
 
@@ -1595,18 +1598,16 @@ class Items:
         pickaxe,
     )
 
-    railgun = Item(
-        type=ItemType.power_up,
+    legacy_railgun = Item(
+        type=ItemType.collectible,
         key='railgun',
-        name='Railgun',
+        name='Legacy Railgun',
         emoji='<:railgun:1376071981719359518>',
         description=(
-            'Obliterate the ground when digging! Every hour, you can use this to instantly deal 30 HP to the dirt '
-            'below you while digging, cascading to deeper layers until all 30 HP is used.'
+            'Original version of the railgun. This is now unobtainable as an item: it has now been moved to `.dig railgun`.'
         ),
-        rarity=ItemRarity.rare,
+        rarity=ItemRarity.epic,
         price=50000,
-        buyable=True,
     )
 
     dynamite = Item(
@@ -1614,7 +1615,10 @@ class Items:
         key='dynamite',
         name='Dynamite',
         emoji='<:dynamite:1377482796255154246>',
-        description='Deal a great amount of HP to surrounding dirt when digging! Consumed upon use.',
+        description=(
+            'Deal a great amount of HP to surrounding dirt when digging! Consumed upon use. '
+            'Dynamite power scales with your `.level` and `.prestige`.'
+        ),
         rarity=ItemRarity.uncommon,
         sell=5000,
         buyable=False,
@@ -1634,6 +1638,8 @@ class Items:
                 banknote: (0.05, 1, 1),
                 padlock: (0.5, 1, 1),
             },
+            orbs_chance=0.1,
+            orbs_quantity=(1, 2),
         ),
     )
 
@@ -1653,6 +1659,8 @@ class Items:
                 lifesaver: (0.5, 1, 1),
                 padlock: (0.75, 1, 2),
             },
+            orbs_chance=0.1,
+            orbs_quantity=(2, 4),
         ),
         rarity=ItemRarity.uncommon,
     )
@@ -1675,6 +1683,8 @@ class Items:
                 lifesaver: (0.5, 1, 2),
                 padlock: (0.75, 1, 2),
             },
+            orbs_chance=0.1,
+            orbs_quantity=(3, 6),
         ),
         rarity=ItemRarity.rare,
     )
@@ -1697,6 +1707,8 @@ class Items:
                 lifesaver: (0.5, 1, 2),
                 padlock: (0.75, 1, 2),
             },
+            orbs_chance=0.1,
+            orbs_quantity=(5, 10),
         ),
         rarity=ItemRarity.uncommon,
     )
@@ -1722,6 +1734,8 @@ class Items:
                 lifesaver: (0.5, 1, 3),
                 padlock: (0.75, 2, 3),
             },
+            orbs_chance=0.2,
+            orbs_quantity=(7, 12),
         ),
         rarity=ItemRarity.epic,
     )
@@ -1750,6 +1764,8 @@ class Items:
                 lifesaver: (0.5, 2, 4),
                 padlock: (0.75, 2, 5),
             },
+            orbs_chance=0.3,
+            orbs_quantity=(10, 15),
         ),
         rarity=ItemRarity.legendary,
     )
@@ -1780,6 +1796,8 @@ class Items:
                 lifesaver: (0.5, 2, 6),
                 padlock: (0.75, 3, 8),
             },
+            orbs_chance=0.4,
+            orbs_quantity=(15, 20),
         ),
         rarity=ItemRarity.mythic,
     )
@@ -1800,14 +1818,19 @@ class Items:
         original = await ctx.send(f'{crate.emoji} Opening {formatted}...', reference=ctx.message)
 
         metadata = crate.metadata
-        profit = random.randint(metadata.minimum * quantity, metadata.maximum * quantity)
+        profit = np.sum(np.random.randint(metadata.minimum, metadata.maximum, size=quantity)).astype(int)
+        orbs = (
+            sum(
+                0 if random.random() >= metadata.orbs_chance else random.randint(*metadata.orbs_quantity)
+                for _ in range(quantity)
+            )
+        )
 
         async with ctx.db.acquire() as conn:
             record = await ctx.db.get_user_record(ctx.author.id)
-            await record.add(wallet=profit, connection=conn)
+            await record.add(wallet=profit, orbs=orbs, connection=conn)
 
             items = defaultdict(int)
-
             for _ in range(quantity):
                 for item, (chance, lower, upper) in metadata.items.items():
                     if random.random() >= chance:
@@ -1821,7 +1844,10 @@ class Items:
 
         await asyncio.sleep(random.uniform(1.5, 3.5))
 
-        readable = f'{Emojis.coin} {profit:,}\n' + '\n'.join(
+        readable = f'{Emojis.coin} {profit:,}\n'
+        if orbs > 0:
+            readable += f'{Emojis.orb} {orbs:,}\n'
+        readable += '\n'.join(
             f'{item.emoji} {item.name} x{quantity:,}' for item, quantity in items.items()
         )
         await original.edit(content=f'You opened {formatted} and received:\n{readable}')
@@ -2215,19 +2241,31 @@ class Reward(NamedTuple):
     """Reward for completing a milestone"""
     coins: int = 0
     items: dict[Item, int] = {}
+    orbs: int = 0
 
     @classmethod
-    def from_raw(cls, coins: int, items_by_key: dict[str, int]) -> Reward:
+    def from_raw(cls, coins: int, items_by_key: dict[str, int], orbs: int) -> Reward:
         return cls(
             coins=coins,
             items={get_by_key(Items, key): quantity for key, quantity in items_by_key.items()},
+            orbs=orbs,
         )
+
+    @classmethod
+    def from_db_wheel(cls, raw: str) -> Reward:
+        if raw.startswith('orbs:'):
+            return cls(orbs=int(raw[5:]))
+        if raw.isdigit():
+            return cls(coins=int(raw))
+        return cls(items={get_by_key(Items, raw): 1})
 
     @property
     def chunks(self) -> list[str]:
         base = []
         if self.coins > 0:
             base.append(f'{Emojis.coin} **{self.coins:,}**')
+        if self.orbs > 0:
+            base.append(f'{Emojis.orb} **{self.orbs:,}**')
         for item, quantity in self.items.items():
             base.append(item.get_sentence_chunk(quantity))
         return base
@@ -2235,6 +2273,11 @@ class Reward(NamedTuple):
     @property
     def short(self) -> str:
         return humanize_list(self.chunks) or 'N/A'
+
+    @property
+    def principal_chunk(self) -> str:
+        chunks = self.chunks
+        return chunks[0] if chunks else 'N/A'
 
     @property
     def principal_item(self) -> Item | None:
@@ -2245,9 +2288,23 @@ class Reward(NamedTuple):
     def principal_emoji(self) -> str:
         if self.items:
             return self.principal_item.emoji
+        if self.orbs > 0:
+            return Emojis.orb
         if self.coins > 0:
             return Emojis.coin
         return Emojis.space
+
+    @property
+    def principal_label(self) -> str:
+        if self.items:
+            qnt = self.items[self.principal_item]
+            return self.principal_item.name if qnt == 1 else self.principal_item.get_sentence_chunk(qnt, bold=False)
+        if self.orbs > 0:
+            s = 's' if self.orbs != 1 else ''
+            return f'{self.orbs:,} orb' + s
+        if self.coins > 0:
+            s = 's' if self.coins != 1 else ''
+            return f'{self.coins:,} coin' + s
 
     def __str__(self) -> str:
         return '\n'.join(f'- {chunk}' for chunk in self.chunks)
@@ -2256,10 +2313,11 @@ class Reward(NamedTuple):
         return Reward(
             coins=self.coins + other.coins,
             items={k: self.items.get(k, 0) + other.items.get(k, 0) for k in {*self.items, *other.items}},
+            orbs=self.orbs + other.orbs,
         )
 
     def __bool__(self) -> bool:
-        return self.coins > 0 or bool(self.items)
+        return self.coins > 0 or self.orbs > 0 or bool(self.items)
 
     @property
     def items_by_key(self) -> dict[str, int]:
@@ -2267,35 +2325,68 @@ class Reward(NamedTuple):
 
     async def apply(self, record: UserRecord, *, connection: asyncpg.Connection | None = None) -> None:
         """Applies the reward to the user."""
-        if self.coins:
-            await record.add(wallet=self.coins, connection=connection)
+        if self.coins or self.orbs:
+            await record.add(wallet=self.coins, orbs=self.orbs, connection=connection)
         if self.items:
             await record.inventory_manager.add_bulk(**self.items_by_key, connection=connection)
+
+    def check(self, record: UserRecord) -> bool:
+        """Checks if the reward as a price can be properly charged for the given record.
+
+        Inventory manager MUST be ready before calling this method.
+        """
+        inventory = record.inventory_manager.cached
+        return (
+            record.wallet >= self.coins
+            and record.orbs >= self.orbs
+            and all(inventory.quantity_of(item) >= quantity for item, quantity in self.items.items())
+        )
+
+    async def charge(self, record: UserRecord, *, connection: asyncpg.Connection | None = None) -> None:
+        """Charges the reward from the user."""
+        if self.coins or self.orbs:
+            await record.add(wallet=-self.coins, orbs=-self.orbs, connection=connection)
+        if self.items:
+            items = {item.key: -quantity for item, quantity in self.items.items() if quantity > 0}
+            await record.inventory_manager.add_bulk(**items, connection=connection)
 
     def to_notification_data_kwargs(self) -> dict[str, Any]:
         return {
             'rcoins': self.coins,
             'ritems': self.items_by_key,
+            'rorbs': self.orbs,
         }
+
+    def to_db_wheel(self) -> str:
+        if self.orbs > 0:
+            return f'orbs:{self.orbs}'
+        if self.coins > 0:
+            return str(self.coins)
+        return self.principal_item.key
+
+
+Price = Reward
 
 
 VOTE_REWARDS: Final[dict[int, Reward]] = {
-    5: Reward(coins=5000),
+    5: Reward(coins=5_000),
     10: Reward(items={Items.cigarette: 1, Items.banknote: 1, Items.dynamite: 1}),
-    15: Reward(coins=10000, items={Items.alcohol: 1}),
+    15: Reward(coins=10_000, items={Items.alcohol: 1}, orbs=5),
     20: Reward(items={Items.key: 1, Items.cheese: 1, Items.banknote: 1}),
-    25: Reward(coins=15000, items={Items.fish_bait: 100, Items.dynamite: 5, Items.banknote: 1}),
+    25: Reward(coins=15_000, items={Items.fish_bait: 100, Items.dynamite: 5, Items.banknote: 1}, orbs=10),
     30: Reward(items={Items.durable_pickaxe: 1, Items.dynamite: 5}),
-    35: Reward(coins=20000, items={Items.banknote: 2}),
+    35: Reward(coins=20_000, items={Items.banknote: 2}, orbs=10),
     40: Reward(items={Items.durable_shovel: 1, Items.dynamite: 5}),
-    45: Reward(coins=25000, items={Items.banknote: 2}),
+    45: Reward(coins=25_000, items={Items.banknote: 2}, orbs=20),
     50: Reward(items={Items.voting_trophy: 1}),
-    55: Reward(coins=30000, items={Items.banknote: 3}),
+    55: Reward(coins=30_000, items={Items.banknote: 3}, orbs=30),
     60: Reward(items={Items.spinning_coin: 1}),
-    65: Reward(coins=35000, items={Items.banknote: 3}),
+    65: Reward(coins=35_000, items={Items.banknote: 3}, orbs=30),
     70: Reward(items={Items.legendary_crate: 1}),
-    75: Reward(coins=50000, items={Items.banknote: 5}),
+    75: Reward(coins=50_000, items={Items.banknote: 5}, orbs=30),
     80: Reward(items={Items.mythic_crate: 1}),
+    90: Reward(orbs=40),
+    100: Reward(items={Items.plasma_shovel: 1}, orbs=50),
 }
 
 LEVEL_REWARDS: Final[dict[int, Reward]] = {

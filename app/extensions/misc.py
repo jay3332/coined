@@ -609,7 +609,7 @@ class Miscellaneous(Cog):
     _CD_FIELDS: list[tuple[Callable[[UserRecord], datetime.datetime | None], str]] = [
         (
             lambda record: record.railgun_expiry,
-            Items.railgun.get_display_name(bold=True),
+            f'{Emojis.railgun} **Railgun**',
         ),
         (
             lambda record: record.alcohol_expiry,

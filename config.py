@@ -117,6 +117,7 @@ class Emojis:
     arrow = '<:a:1379658452774949008>'
     refresh = '<:r:1374213217806712882>'
     topgg_upvote = '<:upvote:1379979028118638662>'
+    menu = '<:list:1387597834299248670>'
 
     orb = '<:o:1379658492519907450>'
     quest_pass = '\U0001f396\ufe0f'  # TODO
@@ -124,10 +125,12 @@ class Emojis:
     hp = '<:h:1379658483363741706>'
     bolt = '<:b:1379658454406398054>'
     max_bolt = '<:z:1379658666265022565>'
+    railgun = '<:railgun:1376071981719359518>'
 
     enabled = '<:e:1379658481329508503>'
     disabled = '<:d:1379658477986775110>'
     neutral = '<:n:1379658491207352371>'
+    warning = '<:w:1434596611417309407>'
 
     class Subscriptions:
         coined_silver: str = '<:coined_silver:1382090510503641219>'
@@ -241,6 +244,26 @@ class Emojis:
         right_mid = '<:p:1379658560551649371>'
         right_high = '<:p:1379658563592392775>'
         right_full = '<:p:1379658566306365450>'
+
+    class Battery:
+        empty = '<:battery_low:1386940318192238613>'
+        low = '<:battery_low:1386940318192238613>'
+        mid = '<:battery_mid:1386940325989191832>'
+        high = '<:battery_full:1386940308222119996>'
+        full = '<:battery_full:1386940308222119996>'
+
+        @classmethod
+        def from_ratio(cls, ratio: float) -> str:
+            if ratio < 0.01:
+                return cls.empty
+            elif ratio <= 0.30:
+                return cls.low
+            elif ratio <= 0.60:
+                return cls.mid
+            elif ratio <= 0.90:
+                return cls.high
+            else:
+                return cls.full
 
     class Expansion:
         first = '<:x:1379658653661003788>'

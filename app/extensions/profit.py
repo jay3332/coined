@@ -39,7 +39,6 @@ from app.data.skills import RobberyTrainingButton
 from app.database import NotificationData, QuestManager, QuestRecord, RobFailReason, UserRecord
 from app.extensions.misc import _get_retry_after
 from app.features.battles import PvEBattleView
-from app.features.digging import DiggingView
 from app.features.wheel import WheelView
 from app.util.common import (
     cutoff,
@@ -419,13 +418,20 @@ class Profit(Cog):
 
         async with ctx.db.acquire() as conn:
             profit = await record.add_coins(base * multiplier, ctx=ctx, connection=conn)
-            message = f'{Emojis.coin} **{profit:,}**'
+            message = [f'{Emojis.coin} **{profit:,}**']
 
             if random.random() < item_chance:
                 item = random.choices(list(self.BEG_ITEMS), list(self.BEG_ITEMS.values()))[0]
 
-                message += f' and {item.get_sentence_chunk(1)}'
+                message += message.append(item.get_sentence_chunk(1))
                 await record.inventory_manager.add_item(item, 1, connection=conn)
+
+            if random.random() < 0.1:
+                orbs = random.randint(1, 2)
+                await record.add(orbs=orbs)
+                message.append(f'{Emojis.orb} an **orb**' if orbs == 1 else f'{Emojis.orb} **{orbs} orbs**')
+
+            message = humanize_list(message)
 
         embed.colour = Colors.success
         embed.description = self._capitalize_first(
@@ -958,33 +964,6 @@ class Profit(Cog):
             await game.advance(ctx)  # type: ignore
 
         await game.wait()
-
-    @command(aliases={'shovel', 'di', 'mine', 'pickaxe', 'm'}, hybrid=True)
-    @simple_cooldown(1, 240)
-    @user_max_concurrency(1)
-    async def dig(self, ctx: Context) -> CommandResponse:
-        """Dig up items from the ground and sell them for profit!"""
-
-        view = DiggingView(ctx)
-        await view.prepare()
-        yield await view.session.generate_image(), view, REPLY, NO_EXTRA
-        await view.wait()
-
-        async with ctx.db.acquire() as conn:
-            record = view.session.record
-            await record.add_exp(view.session.xp_earned, ctx=ctx, connection=conn)
-            await record.add_bank_space(view.session.bank_space_earned, connection=conn)
-
-    # @command()
-    # async def clammerzdih(self, ctx: Context) -> CommandResponse:
-    #     """Dig up items from the ground and sell them for profit!"""
-    #     from app.features.digging import RawDiggingState
-    #
-    #     data = RawDiggingState.from_bytes(await ctx.message.reference.resolved.attachments[0].read())
-    #     view = DiggingView(ctx, session=await DiggingSession.from_dict(ctx, data=data))
-    #     await view.prepare()
-    #     yield await view.session.generate_image(), view, REPLY, NO_EXTRA
-    #     await view.wait()
 
     ABUNDANCE_FOREST_WOOD_CHANCES = {
         None: 1,
@@ -2330,19 +2309,26 @@ class RerollQuestButton(discord.ui.Button['QuestsView']):
 
         self.quest: QuestRecord = self.container.quests.get_active_quest_for_slot(self.slot)
         assert self.quest is not None, 'There should be an active quest for this slot'
-        self.price = 0 if self.container.view.record.quest_rerolls_remaining > 0 else self.quest.reroll_price
+        self.price = None if self.container.view.record.quest_rerolls_remaining > 0 else self.quest.reroll_price
 
         super().__init__(label='Reroll')
         if self.price:
             self.style = discord.ButtonStyle.success
-            self.emoji = Emojis.coin
-            self.label = f'Reroll ({self.price:,} coins)'
+            self.emoji = self.price.principal_emoji
+            self.label = f'Reroll ({self.price.principal_label})'
+
+    @property
+    def _current_record_state(self) -> str:
+        return (
+            f'{Emojis.coin} **{self.view.record.wallet:,}**'
+            if self.price.coins else f'{Emojis.orb} **{self.view.record.orbs}**'
+        )
 
     async def callback(self, interaction: TypedInteraction):
-        if self.price and self.view.record.wallet < self.price:
+        if self.price and not self.price.check(self.view.record):
+            current = self._current_record_state
             return await interaction.response.send_message(
-                f'You need {Emojis.coin} **{self.price:,}** to reroll this quest, but you only have '
-                f'{Emojis.coin} **{self.view.record.wallet:,}**.',
+                f'You need {self.price.principal_chunk} to reroll this quest, but you only have {current}.',
                 ephemeral=True,
             )
 
@@ -2351,7 +2337,7 @@ class RerollQuestButton(discord.ui.Button['QuestsView']):
 
             if self.price:
                 self.container.quests._pending_rerolls[self.slot] = self.quest.reroll_number + 1
-                await self.view.record.add(wallet=-self.price, connection=conn)
+                await self.price.charge(self.view.record, connection=conn)
             else:
                 await self.view.record.add(quest_rerolls_remaining=-1, connection=conn)
                 await self.view.record.update(last_quest_reroll_update=discord.utils.utcnow(), connection=conn)
@@ -2361,8 +2347,8 @@ class RerollQuestButton(discord.ui.Button['QuestsView']):
 
         if self.price:
             await interaction.followup.send(
-                f'Rerolled the quest for {Emojis.coin} **{self.price:,}**.\n'
-                f'{Emojis.Expansion.standalone} You now have {Emojis.coin} **{self.view.record.wallet:,}**',
+                f'Rerolled the quest for {self.price.principal_chunk}.\n'
+                f'{Emojis.Expansion.standalone} You now have {self._current_record_state}',
                 ephemeral=True,
             )
 
@@ -2479,7 +2465,7 @@ class QuestPassContainer(discord.ui.Container['QuestPassView'], NavigableItem):
         self.nav = NavigationRow(self)
 
         tier, _, _ = self.record.quest_pass_tier_data
-        self.page = min(self.max_pages, tier // self.REWARDS_PER_PAGE)
+        self.page = min(self.max_pages - 1, tier // self.REWARDS_PER_PAGE)
 
     @property
     def current_page(self) -> int:

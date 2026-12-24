@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import datetime
 from collections import OrderedDict
-from functools import wraps
+from functools import cached_property, wraps
 from typing import Any, Awaitable, Callable, NamedTuple, Literal, TYPE_CHECKING, Union, Self
 
 import discord
@@ -38,6 +38,10 @@ class Context(TypedContext):
     @property
     def db(self) -> Database:
         return self.bot.db
+
+    @cached_property
+    def author_record(self) -> UserRecord:
+        return self.bot.db.get_user_record(self.author.id, fetch=False)
 
     @property
     def now(self) -> datetime.datetime:
@@ -146,6 +150,9 @@ class Context(TypedContext):
 
             await self.maybe_edit(self._message, content, **kwargs)
             return self._message
+        
+        if 'attachments' in kwargs:
+            kwargs['files'] = kwargs.pop('attachments')
 
         try:
             result = await super().send(content, **kwargs)

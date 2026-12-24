@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from typing import Any, Iterable, TYPE_CHECKING
 
 import discord
@@ -15,6 +16,20 @@ from config import Colors, default_permissions, support_server, website
 
 if TYPE_CHECKING:
     from app.core import Cog, Context, GroupCommand
+
+COG_ORDER = [
+    'Profit',
+    'Transactions',
+    'Stats',
+    'Digging',
+    'Pets',
+    'Jobs',
+    'Skill',
+    'Farming',
+    'Casino',
+    'Miscellaneous',
+    'Combat',
+]
 
 
 class CogSelect(discord.ui.Select[PaginatorView]):
@@ -178,8 +193,16 @@ class HelpCommand(commands.HelpCommand):
         return mapping
 
     @staticmethod
-    def filter_mapping(mapping: dict[Cog, list[Command]]) -> dict[Cog, list[Command]]:
-        return {cog: v for cog, v in mapping.items() if not getattr(cog, '__hidden__', True)}
+    def filter_mapping(mapping: dict[Cog, list[Command]]) -> OrderedDict[Cog, list[Command]]:
+        base = {cog.qualified_name: (cog, v) for cog, v in mapping.items() if not getattr(cog, '__hidden__', True)}
+        order = []
+        
+        for cog_name in COG_ORDER:
+            if cog_name in base:
+                order.append(base.pop(cog_name))
+        
+        order.extend(base.values())
+        return OrderedDict(order)
 
     @classmethod
     def _walk_commands(cls, cmds: list[Command]) -> Iterable[Command]:
@@ -210,7 +233,7 @@ class HelpCommand(commands.HelpCommand):
         fields = [
             {
                 'name': f'{getattr(cog, "emoji", "")} {cog.qualified_name}',
-                'value': f'{cog.description}\n{cls.format_commands(cmds)}',
+                'value': f'{cog.description}\n{cls.format_commands(cmd for cmd in cmds if not cmd.hidden)}',
                 'inline': False,
             }
             for cog, cmds in mapping.items()
@@ -218,7 +241,7 @@ class HelpCommand(commands.HelpCommand):
 
         return Paginator(
             ctx,
-            FieldBasedFormatter(embed, fields, per_page=5, page_in_footer=True),
+            FieldBasedFormatter(embed, fields, per_page=6, page_in_footer=True),
             center_button=CenterButton(ctx),
             other_components=[CogSelect(mapping), *LINKS(ctx.bot)],
             row=1,

@@ -45,6 +45,7 @@ MISSING = sentinel('MISSING', bool=False, repr='MISSING')
 CURRENCY_COGS: Final[frozenset[str]] = frozenset({
     'Casino',
     'Combat',
+    'Digging',
     'Farming',
     'Jobs',
     'Pets',
@@ -97,9 +98,7 @@ async def process_message(ctx: Context, payload: Any) -> discord.Message | None:
         return
 
     kwargs = {}
-    # noinspection PyTypeChecker
     kwargs.setdefault('embeds', [])
-    # noinspection PyTypeChecker
     kwargs.setdefault('files', [])
 
     if not isinstance(payload, (set, tuple, list)):
@@ -142,6 +141,8 @@ async def process_message(ctx: Context, payload: Any) -> discord.Message | None:
             paginator = part
 
         elif isinstance(part, dict):
+            if 'attachments' in part:
+                part['files'] = part.pop('attachments')
             kwargs.update(part)
 
         elif part is None:
@@ -191,9 +192,11 @@ async def process_message(ctx: Context, payload: Any) -> discord.Message | None:
                 f'Here is one of our partners: https://discord.gg/{partner}'
             )
 
-    if kwargs.get('content') and isinstance(kwargs.get('view'), discord.ui.LayoutView):
-        kwargs['view'].add_item(discord.ui.TextDisplay(kwargs['content']))
-        del kwargs['content']
+    if isinstance(kwargs.get('view'), discord.ui.LayoutView):
+        if kwargs.get('content'):
+            kwargs['view'].add_item(discord.ui.TextDisplay(kwargs['content']))
+        for key in ('content', 'embeds', 'embed'):
+            kwargs.pop(key, None)
 
     if 'files' in kwargs and kwargs.get('edit'):
         kwargs['attachments'] = kwargs.pop('files')

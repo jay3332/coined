@@ -48,3 +48,9 @@ class Settings:
         name='Hide Tips',
         description='When enabled, you will no longer see occasional tips in the bot\'s messages.'
     )
+
+    compact_digging = Setting(
+        key='compact_digging',
+        name='Compact Digging',
+        description='When enabled, less information will be shown in the dig command.'
+    )

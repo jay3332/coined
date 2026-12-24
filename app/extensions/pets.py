@@ -483,8 +483,8 @@ class PetsCog(Cog, name='Pets'):
         ]
 
     @command('feed', alias='fe', hidden=True)
-    async def _legacy_feed(self, ctx: Context) -> CommandResponse:
-        return f'This command has moved to `{ctx.clean_prefix}pets feed`.', BAD_ARGUMENT
+    async def _legacy_feed(self, ctx: Context, *, pet: query_pet = None) -> None:
+        await ctx.invoke(self.pets_feed, pet=pet)  # type: ignore
 
 
 def _format_level_data(record: PetRecord) -> str:

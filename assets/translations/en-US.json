@@ -2,7 +2,7 @@
   "commands": {
     "skills": {
       "name": "skills",
-      "description": "View a dashboard of all of your skills, or information on a specific skill."
+      "description": "View a dashboard of all your skills, or information on a specific skill."
     },
     "skills_list": {
       "name": "list",
@@ -38,6 +38,50 @@
         }
       }
     },
+    "dig": {
+      "name": "dig",
+      "description": "Dig up items from the ground and sell them for profit!"
+    },
+    "dig_start": {
+      "name": "start",
+      "description": "Starts a new digging session. Dig up coins and items from the ground!",
+      "options": {
+        "biome": {
+          "name": "biome",
+          "description": "The biome to dig in. Leave blank to dig in your default biome."
+        }
+      }
+    },
+    "dig_biomes": {
+      "name": "biomes",
+      "description": "View, manage, buy, and explore individual digging biomes."
+    },
+    "dig_biomes_view": {
+      "name": "view",
+      "description": "View, manage, buy, and explore individual digging biomes.",
+      "options": {
+        "biome": {
+          "name": "biome",
+          "description": "The specific biome to view"
+        }
+      }
+    },
+    "dig_biomes_list": {
+      "name": "list",
+      "description": "View and browse a list of all biomes."
+    },
+    "dig_backpacks": {
+      "name": "backpacks",
+      "description": "View the backpack shop and manage your backpacks."
+    },
+    "dig_railgun": {
+      "name": "railgun",
+      "description": "View and upgrade your digging railgun!"
+    },
+    "dig_drills": {
+      "name": "drills",
+      "description": "View and manage your digging drills."
+    },
     "ping": {
       "name": "ping",
       "description": "Pong! Sends the bot's API latency."
@@ -71,6 +115,7 @@
           "description": "The setting to change",
           "choices": {
             "anonymous_mode": "Anonymous Mode",
+            "compact_digging": "Compact Digging",
             "dm_notifications": "DM Notifications",
             "hide_partnerships": "Hide Partnerships",
             "hide_tips": "Hide Tips"
@@ -294,10 +339,6 @@
         }
       }
     },
-    "backpacks": {
-      "name": "backpacks",
-      "description": "View the backpack shop and manage your backpacks."
-    },
     "repair": {
       "name": "repair",
       "description": "Repair a repairable item at the repair shop.",
@@ -379,10 +420,6 @@
     "fish": {
       "name": "fish",
       "description": "Use your fishing pole to fish for fish and sell them for profit!"
-    },
-    "dig": {
-      "name": "dig",
-      "description": "Dig up items from the ground and sell them for profit!"
     },
     "chop": {
       "name": "chop",

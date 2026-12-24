@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, AsyncGenerator, AsyncIterable, Awaitable, Callable, ParamSpec, TYPE_CHECKING, TypeAlias, TypeVar
 
-from discord import Embed, File, Interaction
+from discord import Embed, File, Interaction, Webhook
 from discord.ext import commands
 from discord.ui import LayoutView, View
 
@@ -42,6 +42,7 @@ class TypedInteraction(Interaction):
     client: Bot
     channel: InteractionChannel
     response: InteractionResponse[Bot]
+    followup: Webhook
 
 
 # noinspection PyPropertyDefinition

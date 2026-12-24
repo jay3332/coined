@@ -144,7 +144,7 @@ class BaseCurve:
         return level, exp, requirement
 
     def compute_level(self, exp: int) -> tuple[int, int, int]:
-        # Note: computing with a binary search assumes curve is ALWAYS increasing
+        # Note: computing with a binary search assumes curve is ALWAYS increasingpublic
         if exp < self._total_exp_linear_threshold:
             return self._compute_level_linear(exp)
         if exp > self._sums[-1]:
@@ -154,6 +154,27 @@ class BaseCurve:
         exp -= self.total_exp_needed_to_complete(level - 1)
         requirement = self.requirement_for(level)
         return level, exp, requirement
+
+
+class PolynomialCurve(BaseCurve):
+    """Models any polynomial curve, even with fractional powers, f(x) = a*x^m + b*x^n + ... + c."""
+    def __init__(self, coefficients: list[float], powers: list[float], **kwargs) -> None:
+        if len(coefficients) != len(powers):
+            raise ValueError("Coefficients and powers must have the same length.")
+
+        self.coefficients: list[float] = coefficients
+        self.powers: list[float] = powers
+        super().__init__(**kwargs)
+        
+    def unrounded(self, x: float) -> float:
+        return max(0, sum(coef * x ** power for coef, power in zip(self.coefficients, self.powers)))
+    
+    def __repr__(self) -> str:
+        return f'PolynomialCurve(coefficients={self.coefficients}, powers={self.powers})'
+    
+    def __str__(self) -> str:
+        terms = (f'{coef}x^{power}' for coef, power in zip(self.coefficients, self.powers))
+        return ' + '.join(terms) if terms else '0'
 
 
 class CubicCurve(BaseCurve):
@@ -190,7 +211,7 @@ class CubicCurve(BaseCurve):
         return cls(0.25, 11.75, 88)
 
     def __repr__(self) -> str:
-        return f"CubicCurve(a={self.a}, b={self.b}, c={self.c}, d={self.d} threshold={self.threshold})"
+        return f"CubicCurve(a={self.a}, b={self.b}, c={self.c}, d={self.d}, threshold={self.threshold})"
 
 
 class ExponentialCurve(BaseCurve):
@@ -333,12 +354,12 @@ def humanize_small_duration(seconds: float, /) -> str:
     return "<1 ps"
 
 
-def humanize_duration(seconds: int | float | datetime.timedelta, depth: int = 3):
+def humanize_duration(seconds: int | float | datetime.timedelta, depth: int = 3, *, short: bool = False):
     """Formats a duration (in seconds) into one that is human-readable."""
     if isinstance(seconds, datetime.timedelta):
         seconds = seconds.total_seconds()
     if seconds < 1:
-        return '<1 second'
+        return '<1s' if short else '<1 second'
 
     m, s = divmod(seconds, 60)
     h, m = divmod(m, 60)
@@ -347,12 +368,22 @@ def humanize_duration(seconds: int | float | datetime.timedelta, depth: int = 3)
     y, mo = divmod(mo, 12)
 
     if y > 100:
-        return ">100 years"
+        return '>100y' if short else '>100 years'
 
+    year, month, day, hour, minute, second = (
+        'y', 'mo', 'd', 'h', 'm', 's'
+    ) if short else (
+        ' year', ' month', ' day', ' hour', ' minute', ' second'
+    )
     y, mo, d, h, m, s = [int(entity) for entity in (y, mo, d, h, m, s)]
-    items = (y, 'year'), (mo, 'month'), (d, 'day'), (h, 'hour'), (m, 'minute'), (s, 'second')
+    items = (y, year), (mo, month), (d, day), (h, hour), (m, minute), (s, second)
 
-    as_list = [f"{quantity} {unit}{'s' if quantity != 1 else ''}" for quantity, unit in items if quantity > 0]
+    as_list = [
+        f"{quantity}{unit}{'s' if quantity != 1 and not short else ''}"
+        for quantity, unit in items if quantity > 0
+    ]
+    if short:
+        return ' '.join(as_list[:depth])
     return humanize_list(as_list[:depth])
 
 
@@ -444,7 +475,7 @@ def progress_bar(ratio: float, *, length: int = 8, u200b: bool = True, provider:
 
 
 @overload
-def pick(d: Mapping[str, V], /, *keys: str, **transform_keys: V) -> dict[str, V]:
+def pick(d: Mapping[str, V], /, *keys: str, **transform_keys: str) -> dict[str, V]:
     ...
 
 
@@ -453,7 +484,7 @@ def pick(d: Mapping[K, V], /, *keys: K) -> dict[K, V]:
     ...
 
 
-def pick(d: Mapping[K, V], /, *keys: K, **transform_keys: V) -> dict[K, V]:
+def pick(d: Mapping[K, V], /, *keys: K, **transform_keys: K) -> dict[K, V]:
     """Picks keys from a dictionary and returns them in a new dictionary."""
     if transform_keys:
         return {transform_keys.get(k, k): v for k, v in d.items() if k in keys or k in transform_keys}

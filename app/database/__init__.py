@@ -17,8 +17,8 @@ import discord.utils
 from discord.utils import cached_property, format_dt
 
 from app.data.abilities import Ability, Abilities
-from app.data.backpacks import Backpack, Backpacks
-from app.data.items import CropMetadata, Item, Items, Reward, LEVEL_REWARDS
+from app.data.digging import Backpack, Backpacks, Biome, Biomes, DrillSkin, DrillSkins
+from app.data.items import CropMetadata, Item, Items, Price, Reward, LEVEL_REWARDS
 from app.data.jobs import Job, Jobs
 from app.data.pets import Pet, Pets
 from app.data.quests import (
@@ -32,14 +32,17 @@ from app.data.quests import (
 )
 from app.data.skills import Skill, Skills
 from app.database.migrations import Migrator
+from app.features.digging import DiggingState, RawDiggingState
 from app.util.common import (
     CubicCurve,
     ExponentialCurve,
+    PolynomialCurve,
     expansion_list,
     get_by_key,
     image_url_from_emoji,
     next_utc_midnight,
-    next_weekday_utc_midnight, pick,
+    next_weekday_utc_midnight,
+    pick,
     progress_bar,
 )
 from app.util.views import StaticCommandButton
@@ -332,6 +335,7 @@ class NotificationData:
         level: int
         rcoins: int = 0
         ritems: dict[str, int] = {}
+        rorbs: int = 0
 
         type = 0
         title = 'You leveled up!'
@@ -340,8 +344,8 @@ class NotificationData:
 
         def describe(self, _: Bot) -> str:
             extra = ''
-            if self.rcoins or self.ritems:
-                reward = Reward.from_raw(self.rcoins, self.ritems)
+            if self.rcoins or self.ritems or self.rorbs:
+                reward = Reward.from_raw(self.rcoins, self.ritems, self.rorbs)
                 extra = (
                     f' You received some rewards.\n\n'
                     f'**Milestone reached!** You received the following for leveling up:\n{reward}'
@@ -456,6 +460,7 @@ class NotificationData:
         milestone: int | None = None
         rcoins: int = 0
         ritems: dict[str, int] = {}
+        rorbs: int = 0
 
         type = 7
         title = 'Thank you for voting!'
@@ -468,7 +473,7 @@ class NotificationData:
 
             extra = ''
             if self.rcoins or self.ritems:
-                reward = Reward.from_raw(self.rcoins, self.ritems)
+                reward = Reward.from_raw(self.rcoins, self.ritems, self.rorbs)
                 extra = f'\n\n**Voting Milestone reached!** Upon reaching **{self.milestone} votes** you received:\n{reward}'
 
             return (
@@ -1393,18 +1398,24 @@ class QuestRecord:
         return not self.is_completed and not self.is_expired
 
     @property
-    def reroll_price(self) -> int:
+    def reroll_price(self) -> Price:
         slot = self.quest.slot
         assert slot is not QuestSlot.vote
         match slot:
             case QuestSlot.recurring_easy:
-                return 2_000 * 2 ** self.reroll_number
+                coins = 4_000 * 2 ** self.reroll_number
             case QuestSlot.recurring_mid:
-                return 7_000 * 2 ** self.reroll_number
+                coins = 10_000 * 2 ** self.reroll_number
             case QuestSlot.recurring_hard:
-                return 20_000 * 2 ** self.reroll_number
+                coins = 30_000 * 2 ** self.reroll_number
             case QuestSlot.daily_1 | QuestSlot.daily_2:
-                return 5_000 * 2 ** self.reroll_number
+                coins = 8_000 * 2 ** self.reroll_number
+            case _:
+                raise NotImplementedError
+
+        if coins > 50_000:
+            return Price(orbs=coins // 2_500)
+        return Price(coins=coins)
 
     async def add_progress(
         self,
@@ -1719,6 +1730,503 @@ class QuestManager:
             quest.reroll_number = 0
 
 
+class DiggingDrillState(IntEnum):
+    idle = 0
+    drilling = 1
+    recharging = 2
+
+    @property
+    def is_idle(self) -> bool:
+        return self is DiggingDrillState.idle
+
+    @property
+    def is_drilling(self) -> bool:
+        return self is DiggingDrillState.drilling
+
+    @property
+    def is_recharging(self) -> bool:
+        return self is DiggingDrillState.recharging
+
+
+@dataclass
+class DiggingDrillRecord:
+    manager: DiggingDrillsManager
+    drill_id: int
+    total_exp: int
+    skin: DrillSkin
+    biome: Biome | None
+    state: DiggingDrillState
+    state_changed_at: datetime.datetime
+    last_updated_hp_dealt_since_state_changed: int
+    last_updated_battery_remaining: int  # minutes
+    last_updated_at: datetime.datetime
+    extra_hp_per_minute: int
+    extra_battery_capacity: int  # minutes
+
+    @classmethod
+    def from_record(cls, manager: DiggingDrillsManager, record: asyncpg.Record) -> Self:
+        return cls(
+            manager=manager,
+            drill_id=record['drill_id'],
+            total_exp=record['exp'],
+            skin=get_by_key(DrillSkins, record['skin']),
+            biome=get_by_key(Biomes, record['biome']),
+            state=DiggingDrillState(record['state']),
+            state_changed_at=record['state_changed_at'],
+            last_updated_hp_dealt_since_state_changed=record['last_updated_hp_dealt_since_state_changed'],
+            last_updated_battery_remaining=record['last_updated_battery_remaining'],
+            last_updated_at=record['last_updated_at'],
+            extra_hp_per_minute=record['extra_hp_per_minute'],
+            extra_battery_capacity=record['extra_battery_capacity'],
+        )
+
+    @property
+    def record(self) -> UserRecord:
+        return self.manager.record
+
+    @property
+    def level_data(self) -> tuple[int, int, int]:
+        return self.manager.DRILL_LEVELING_CURVE.compute_level(self.total_exp)
+
+    @property
+    def level(self) -> int:
+        return self.level_data[0]
+
+    @property
+    def hp_per_minute(self) -> float:
+        level = self.level
+        base = (
+            self.manager.BASE_HP_PER_MINUTE
+            + 1.5 * level + 0.8 * level ** 1.5 + 0.03 * level * level
+        )
+        return self.skin.hp_multiplier * (
+            base * (1 + self.record.prestige * 0.5) + self.extra_hp_per_minute
+        )
+
+    @property
+    def battery_capacity(self) -> float:  # in minutes
+        level = self.level
+        base = (
+            self.manager.BASE_BATTERY_CAPACITY
+            + 4 * level + 0.75 * level ** 1.5 + 0.12 * level * level
+        )
+        return self.skin.battery_capacity_multiplier * (
+            base * (1 + self.record.prestige * 0.5) + self.extra_battery_capacity
+        )
+
+    @property
+    def current_biome(self) -> DiggingBiome | None:
+        """Returns the current biome record this drill is active in, if any."""
+        return self.manager.parent.biomes.get(self.biome)
+
+    @staticmethod
+    def _transform_record(record: asyncpg.Record) -> dict[str, Any]:
+        base = pick(
+            record, 'state_changed_at', 'last_updated_hp_dealt_since_state_changed',
+            'last_updated_battery_remaining', 'last_updated_at',
+            'extra_hp_per_minute', 'extra_battery_capacity', exp='total_exp',
+        )
+        base['skin'] = get_by_key(DrillSkins, record['skin'])
+        base['biome'] = get_by_key(Biomes, record['biome']) if record['biome'] else None
+        base['state'] = DiggingDrillState(record['state'])
+        return base
+
+    async def update(self, *, connection: asyncpg.Connection | None = None, **kwargs: Any) -> None:
+        if 'skin' in kwargs and isinstance(kwargs['skin'], DrillSkin):
+            kwargs['skin'] = kwargs['skin'].key
+        if 'state' in kwargs and isinstance(kwargs['state'], DiggingDrillState):
+            kwargs['state'] = kwargs['state'].value
+        if 'biome' in kwargs and isinstance(kwargs['biome'], Biome):
+            kwargs['biome'] = kwargs['biome'].key
+
+        query = 'UPDATE dig_drills SET {0} WHERE user_id = $1 AND drill_id = $2 RETURNING *'.format(
+            ', '.join(f'{k} = ${i}' for i, k in enumerate(kwargs, start=3))
+        )
+        record = await (connection or self.manager.record.db).fetchrow(
+            query, self.record.user_id, self.drill_id, *kwargs.values()
+        )
+        self.__dict__.update(self._transform_record(record))
+
+    async def place(self, biome: Biome, *, connection: asyncpg.Connection | None = None) -> None:
+        if self.state is not DiggingDrillState.drilling:
+            await self.set_state(DiggingDrillState.drilling, connection=connection)
+        if self.biome is not biome:
+            await self.update(biome=biome, connection=connection)
+
+    async def set_state(self, state: DiggingDrillState, *, connection: asyncpg.Connection | None = None) -> None:
+        if state is self.state:
+            return
+
+        now = discord.utils.utcnow()
+        if self.state.is_recharging:
+            minutes_of_recharge = (now - self.last_updated_at).total_seconds() / 60
+            await self.add_exp(minutes_of_recharge // 2)
+
+        # remove drill from biome state if it is active
+        elif self.state.is_drilling and self.current_biome and self.current_biome.state:
+            await self.current_biome.state.apply_drills(connection)
+            drills = self.current_biome.state.drills
+            for i, manifest in enumerate(drills):
+                if manifest.drill.drill_id == self.drill_id:
+                    drills.pop(i)
+
+        await self.update(
+            biome=self.biome if state is DiggingDrillState.drilling else None,
+            state=state,
+            state_changed_at=now,
+            last_updated_hp_dealt_since_state_changed=0,
+            last_updated_battery_remaining=self.battery_minutes_remaining,
+            last_updated_at=now,
+            connection=connection,
+        )
+
+    async def set_idle(self, *, connection: asyncpg.Connection | None = None) -> None:
+        await self.set_state(DiggingDrillState.idle, connection=connection)
+
+    async def update_active_state(self, *, connection: asyncpg.Connection | None = None) -> None:
+        await self.update(
+            last_updated_hp_dealt_since_state_changed=self.hp_dealt_since_state_changed,
+            last_updated_battery_remaining=self.battery_minutes_remaining,
+            last_updated_at=discord.utils.utcnow(),
+            connection=connection,
+        )
+
+    @property
+    def missed_hp(self) -> int:
+        """Returns the amount of HP that has been missed since the last update."""
+        if self.state is not DiggingDrillState.drilling:
+            return 0
+
+        elapsed_minutes = min(
+            (discord.utils.utcnow() - self.last_updated_at).total_seconds() / 60,
+            self.last_updated_battery_remaining,
+        )
+        return max(0, round(self.hp_per_minute * elapsed_minutes))
+
+    @property
+    def battery_minutes_remaining(self) -> float:
+        if self.state is DiggingDrillState.idle:
+            return self.last_updated_battery_remaining
+
+        elapsed_minutes = (discord.utils.utcnow() - self.last_updated_at).total_seconds() / 60
+        if self.state is DiggingDrillState.recharging:
+            return min(
+                self.last_updated_battery_remaining + elapsed_minutes * self.manager.recharge_efficiency_per_drill,
+                self.battery_capacity,
+            )
+
+        return max(0.0, self.last_updated_battery_remaining - elapsed_minutes)
+
+    @property
+    def battery_expires_at(self) -> datetime.datetime | None:
+        """Returns the datetime when the battery will:
+
+        - be empty, if active,
+        - be fully charged, if recharging,
+        - or None if idle.
+        """
+        if self.state is DiggingDrillState.idle:
+            return None
+
+        if self.state is DiggingDrillState.drilling:
+            return discord.utils.utcnow() + datetime.timedelta(minutes=self.battery_minutes_remaining)
+
+        remaining_minutes = self.battery_capacity - self.last_updated_battery_remaining
+        return self.last_updated_at + datetime.timedelta(
+            minutes=remaining_minutes / self.manager.recharge_efficiency_per_drill
+        )
+
+    @property
+    def hp_dealt_since_state_changed(self) -> int:
+        """Returns the amount of HP dealt since the last state change."""
+        if self.state is DiggingDrillState.drilling:
+            return self.last_updated_hp_dealt_since_state_changed + self.missed_hp
+        return 0
+
+    async def add_exp(self, exp: int, *, connection: asyncpg.Connection | None = None) -> None:
+        """Adds experience to the drill."""
+        self.total_exp += exp
+        await self.update(exp=self.total_exp + exp, connection=connection)
+
+
+class DiggingDrillsManager:
+    DRILL_LEVELING_CURVE = CubicCurve(0.25, 7.75, 42, 100, precision=20)
+    BASE_HP_PER_MINUTE = 10
+    BASE_BATTERY_CAPACITY = 60  # minutes
+
+    def __init__(self, parent: DiggingManager) -> None:
+        self.record = parent._record
+        self.parent = parent
+        self.cached: dict[int, DiggingDrillRecord] = {}
+        self._task = asyncio.create_task(self.fetch())
+
+    @property
+    def recharge_efficiency(self) -> float:
+        return self.record.data.get('drill_recharge_efficiency', 0.25)
+
+    @property
+    def recharging_drills(self) -> list[DiggingDrillRecord]:
+        """Returns a list of drills that are currently recharging."""
+        return [drill for drill in self.cached.values() if drill.state is DiggingDrillState.recharging]
+
+    @property
+    def recharging_count(self) -> int:
+        return sum(drill.state is DiggingDrillState.recharging for drill in self.cached.values())
+
+    @property
+    def recharge_efficiency_per_drill(self) -> float:
+        return self.recharge_efficiency / max(1, self.recharging_count)
+
+    @property
+    def max_drills(self) -> int:
+        return 2 + self.record.prestige
+
+    @property
+    def drill_price(self) -> Price:
+        if not self.cached:
+            return Price(coins=60_000)
+        return Price(orbs=200 * len(self.cached))
+
+    async def wait(self) -> Self:
+        await self._task
+        return self
+
+    async def refresh_drill_states(self) -> None:
+        for drill in self.recharging_drills:
+            if drill.battery_expires_at is None or drill.battery_expires_at > discord.utils.utcnow():
+                continue
+
+            if drill.state is DiggingDrillState.recharging:
+                await drill.set_state(DiggingDrillState.idle)
+            elif drill.state is DiggingDrillState.drilling:
+                await drill.set_state(DiggingDrillState.recharging)
+
+    async def add_drill(self) -> DiggingDrillRecord:
+        await self.record.db.wait()
+        query = 'INSERT INTO dig_drills (user_id, last_updated_battery_remaining) VALUES ($1, $2) RETURNING *'
+        record = await self.record.db.fetchrow(query, self.record.user_id, self.BASE_BATTERY_CAPACITY)
+        drill = DiggingDrillRecord.from_record(self, record)
+        self.cached[drill.drill_id] = drill
+        return drill
+
+    async def fetch(self) -> None:
+        await self.record.db.wait()
+        query = 'SELECT * FROM dig_drills WHERE user_id = $1'
+        records = await self.record.db.fetch(query, self.record.user_id)
+        self.cached = {r['drill_id']: DiggingDrillRecord.from_record(self, r) for r in records}
+        await self.refresh_drill_states()
+
+
+@dataclass
+class DiggingBiome:
+    manager: DiggingManager
+    biome: Biome
+    session_count: int
+    deepest_dig: int
+    last_session_start: datetime.datetime | None
+    last_session_update: datetime.datetime
+    _raw_state: RawDiggingState | None
+    _state: DiggingState | None = None
+
+    @property
+    def state(self) -> DiggingState | None:
+        if self._state is None and self.raw_state is not None:
+            self._state = self.raw_state.upgrade(self.manager._record, biome=self.biome)
+        return self._state
+
+    @property
+    def raw_state(self) -> RawDiggingState | None:
+        return self._raw_state
+
+    @raw_state.setter
+    def raw_state(self, value: RawDiggingState | None) -> None:
+        self._raw_state = value
+        self._state = None
+
+    @property
+    def is_active(self) -> bool:
+        return self.raw_state is not None
+
+    @classmethod
+    def from_record(cls, manager: DiggingManager, record: asyncpg.Record) -> Self:
+        return cls(
+            manager=manager,
+            biome=get_by_key(Biomes, record['biome']),
+            session_count=record['session_count'],
+            deepest_dig=record['deepest_dig'],
+            last_session_start=record.get('last_session_start'),
+            last_session_update=record['last_session_update'],
+            _raw_state=(
+                RawDiggingState.from_bytes(record['last_session_state'])
+                if record.get('last_session_state') else None
+            ),
+        )
+
+    @property
+    def active_drills(self) -> list[DiggingDrillRecord]:
+        """Returns a list of active drills in this biome."""
+        return [
+            drill for drill in self.manager.drills.cached.values()
+            if drill.biome == self.biome and drill.state is DiggingDrillState.drilling
+        ]
+
+    async def update(self, *, connection: asyncpg.Connection | None = None, **kwargs: Any) -> None:
+        query = 'UPDATE dig_biomes SET {0} WHERE user_id = $1 AND biome = $2 RETURNING *'.format(
+            ', '.join(f'{k} = ${i}' for i, k in enumerate(kwargs, start=3))
+        )
+        connection = connection or self.manager._record.db
+        record = await connection.fetchrow(query, self.manager._record.user_id, self.biome.key, *kwargs.values())
+        base = pick(
+            record,
+            'deepest_dig', 'session_count', 'last_session_start', 'last_session_update', 'last_session_state'
+        )
+
+        if 'last_session_state' in base:
+            raw = base.pop('last_session_state')
+            base['_raw_state'] = raw and RawDiggingState.from_bytes(raw)
+            if raw is None:
+                self._state = None
+
+        self.__dict__.update(base)
+
+    async def start(self) -> DiggingState:
+        """Starts a new digging session and returns the respective state."""
+        state = DiggingState(self.manager._record, biome=self.biome)
+        await state.prepare()
+        await self.update(
+            last_session_start=discord.utils.utcnow(),
+            last_session_update=discord.utils.utcnow(),
+            last_session_state=state.serialize().to_bytes(),
+        )
+        self._state = state
+        return state
+
+    async def save(self, *, connection: asyncpg.Connection | None = None) -> None:
+        if not self.state:
+            return
+
+        await self.update(
+            last_session_update=discord.utils.utcnow(),
+            last_session_state=self.state.serialize().to_bytes(),  # TODO: lossy grid if scale
+            connection=connection,
+        )
+
+    async def finish_session(self, *, connection: asyncpg.Connection | None = None) -> None:
+        """Finishes the current digging session."""
+        if not self.state:
+            return
+
+        for manifest in self.state.drills:
+            await manifest.drill.set_state(DiggingDrillState.recharging, connection=connection)
+
+        deepest_dig = max(self.deepest_dig, self.state.depth)
+        await self.update(
+            connection=connection,
+            session_count=self.session_count + 1,
+            deepest_dig=deepest_dig,
+            last_session_update=discord.utils.utcnow(),
+            last_session_state=None,
+        )
+
+
+class DiggingManager:
+    RAILGUN_CURVE = PolynomialCurve(coefficients=[2.3, 2.2, 0.5], powers=[0, 1, 1.4], precision=1)
+
+    def __init__(self, record: UserRecord) -> None:
+        self._record = record
+        self.drills: DiggingDrillsManager = DiggingDrillsManager(self)
+        self.biomes: dict[Biome, DiggingBiome] = {}
+        self._task = asyncio.create_task(self.fetch())
+
+    @property
+    def railgun_power_orbs(self) -> int | None:
+        """Returns the number of orbs consumed for progressing the railgun power stat"""
+        return self._record.data.get('dig_railgun_power_orbs')
+
+    @property
+    def railgun_power_level_data(self) -> tuple[int, int, int]:
+        return self.RAILGUN_CURVE.compute_level(self.railgun_power_orbs)
+
+    def compute_railgun_power(self, level: int | None = None) -> int:
+        if level is None:
+            level, _, _ = self.railgun_power_level_data
+        return round(30 + 2 * level ** 1.5 + 0.25 * level * level)  # 30 + 2x^1.5 + 0.25x^2
+
+    @property
+    def railgun_power(self) -> int:
+        """Returns the power (HP per use) of the railgun based on `railgun_power_orbs`"""
+        return self.compute_railgun_power()
+
+    @property
+    def railgun_cooldown_orbs(self) -> int | None:
+        """Returns the number of orbs consumed for progressing the cooldown stat"""
+        return self._record.data.get('dig_railgun_cooldown_orbs')
+
+    @property
+    def railgun_cooldown_level_data(self) -> tuple[int, int, int]:
+        return self.RAILGUN_CURVE.compute_level(self.railgun_cooldown_orbs)
+
+    def compute_railgun_cooldown(self, level: int | None = None) -> datetime.timedelta:
+        if level is None:
+            level, _, _ = self.railgun_cooldown_level_data
+        seconds = 3600 / (level + 1) ** 0.6  # 3600 / (x+1)^0.6
+        return datetime.timedelta(seconds=seconds)
+
+    @property
+    def railgun_cooldown(self) -> datetime.timedelta:
+        """Returns the cooldown of the railgun based on `railgun_cooldown_orbs`"""
+        return self.compute_railgun_cooldown()
+
+    @property
+    def railgun_cooldown_expires_at(self) -> datetime.datetime | None:
+        return self._record.railgun_expiry
+
+    @property
+    def railgun_unlocked(self) -> bool:
+        return self.railgun_power_orbs is not None and self.railgun_cooldown_orbs is not None
+
+    @property
+    def railgun_available(self) -> bool:
+        """Returns whether the railgun is available to use."""
+        if not self.railgun_unlocked:
+            return False
+        return self.railgun_cooldown_expires_at is None or discord.utils.utcnow() > self.railgun_cooldown_expires_at
+
+    @property
+    def default_biome(self) -> Biome:
+        return get_by_key(Biomes, self._record.data['dig_default_biome'])
+
+    async def wait(self) -> Self:
+        await self._task
+        return self
+
+    async def wait_for_dependencies(self) -> Self:
+        await self._record.inventory_manager.wait()
+        await self._record.pet_manager.wait()
+        await self._record.quest_manager.wait()
+        return await self.wait()
+
+    async def add_biome(self, biome: Biome, *, connection: asyncpg.Connection | None = None) -> DiggingBiome:
+        """Adds a new biome to the user's digging biomes, or returns the existing record if it exists."""
+        if biome in self.biomes:
+            return self.biomes[biome]
+
+        query = 'INSERT INTO dig_biomes (user_id, biome) VALUES ($1, $2) RETURNING *;'
+        record = await (connection or self._record.db).fetchrow(query, self._record.user_id, biome.key)
+        self.biomes[biome] = biome_record = DiggingBiome.from_record(self, record)
+        return biome_record
+
+    async def fetch(self) -> None:
+        await self.drills.wait()
+        query = "SELECT * FROM dig_biomes WHERE user_id = $1"
+        records = await self._record.db.fetch(query, self._record.user_id)
+        self.biomes = {
+            get_by_key(Biomes, record['biome']): DiggingBiome.from_record(self, record)
+            for record in records
+        }
+        await self.add_biome(Biomes.backyard)
+
+
 class UserPremiumType(IntEnum):
     none = 0
     silver = 1
@@ -1781,6 +2289,7 @@ class UserRecord(BaseRecord):
         self.__crop_manager: CropManager | None = None
         self.__pet_manager: PetManager | None = None
         self.__quest_manager: QuestManager | None = None
+        self.__digging_manager: DiggingManager | None = None
 
     def __repr__(self) -> str:
         return f'<UserRecord user_id={self.user_id}>'
@@ -1890,14 +2399,15 @@ class UserRecord(BaseRecord):
         await self.add(exp=exp, connection=connection)
 
         if self.level > old:
-            rewards = Reward()
+            rewards = Reward(
+                orbs=sum(max(5, level) for level in range(old + 1, self.level + 1))
+            )
             for milestone, reward in LEVEL_REWARDS.items():
                 if self.last_level_reward < milestone <= self.level:
                     rewards += reward
 
-            if rewards:
-                await rewards.apply(self, connection=connection)
-                await self.update(last_level_reward=self.level, connection=connection)
+            await rewards.apply(self, connection=connection)
+            await self.update(last_level_reward=self.level, connection=connection)
 
             await self.notifications_manager.add_notification(
                 NotificationData.LevelUp(level=self.level, **rewards.to_notification_data_kwargs()),
@@ -2306,7 +2816,7 @@ class UserRecord(BaseRecord):
 
     @property
     def railgun_expiry(self) -> datetime.datetime | None:
-        return self.data.get('railgun_cooldown_expires_at')
+        return self.data.get('dig_railgun_cooldown_expires_at')
 
     @property
     def wheel_resets_at(self) -> datetime.datetime | None:
@@ -2323,16 +2833,10 @@ class UserRecord(BaseRecord):
     @property
     def wheel_rewards(self) -> list[Reward] | None:
         if rewards := self.data.get('wheel_rewards'):
-            return [
-                Reward(coins=int(r)) if r.isdigit() else Reward(items={get_by_key(Items, r): 1})
-                for r in rewards
-            ]
+            return [Reward.from_db_wheel(r) for r in rewards]
 
     async def set_wheel_rewards(self, rewards: list[Reward]) -> None:
-        await self.update(wheel_rewards=[
-            str(reward.coins) if reward.coins else reward.principal_item.key
-            for reward in rewards
-        ])
+        await self.update(wheel_rewards=[reward.to_db_wheel() for reward in rewards])
 
     @property
     def quest_rerolls_remaining(self) -> int:
@@ -2354,6 +2858,10 @@ class UserRecord(BaseRecord):
             return self.quest_rerolls_remaining
 
         return self.quest_rerolls_remaining
+
+    @property
+    def compact_digging(self) -> bool:
+        return self.data.get('compact_digging', False)
 
     @property
     def premium_type(self) -> UserPremiumType:
@@ -2416,6 +2924,14 @@ class UserRecord(BaseRecord):
             self.__quest_manager = QuestManager(self)
 
         return self.__quest_manager
+
+    @property
+    def digging_manager(self) -> DiggingManager:
+        """Returns the digging manager for the user."""
+        if not self.__digging_manager:
+            self.__digging_manager = DiggingManager(self)
+
+        return self.__digging_manager
 
 
 class GuildRecord(BaseRecord):

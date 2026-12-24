@@ -6,7 +6,7 @@ from typing import NamedTuple, TYPE_CHECKING
 
 from PIL import Image, ImageDraw
 
-from app.data.items import Item, Items
+from app.data.items import Item, Items, Price
 from app.util.common import executor_function, weighted_choices
 
 if TYPE_CHECKING:
@@ -54,18 +54,38 @@ class Layer(NamedTuple):
 class UnlockRequirements(NamedTuple):
     level: int
     prestige: int = 0
-    price: int = 0
+    coins: int = 0
+    orbs: int = 0
+
+    @property
+    def price(self) -> Price:
+        return Price(coins=self.coins, orbs=self.orbs)
 
 
 class Biome(NamedTuple):
     key: str
     name: str
+    emoji: str
     description: str
     unlock_requirements: UnlockRequirements
     entry_price: int  # Price to enter the biome to dig, charged every time!
-    backdrop_path: str
     layers: list[Layer]
     ore_hp_multiplier: float = 1.0
+    
+    def __repr__(self) -> str:
+        return f'<Biome key={self.key!r} name={self.name!r}>'
+
+    @property
+    def display(self) -> str:
+        return f'{self.emoji} {self.name}'
+
+    @property
+    def backdrop_path(self) -> str:
+        return f'assets/digging/backdrops/{self.key}.png'
+
+    @property
+    def thumbnail_path(self) -> str:
+        return f'assets/digging/thumbnails/{self.key}.png'
 
     def get_layer(self, y: int) -> Layer:
         """Returns the layer for the given GRID y coordinate."""
@@ -86,10 +106,10 @@ class Biomes:
     backyard = Biome(
         key='backyard',
         name='Backyard',
+        emoji='\U0001f3e1',
         description='A familiar place, which you can return to every time',
         unlock_requirements=UnlockRequirements(level=0),
         entry_price=0,
-        backdrop_path='assets/digging/backdrops/backyard.png',
         layers=[
             Layer(
                 depth=0,
@@ -243,10 +263,10 @@ class Biomes:
     desert = Biome(
         key='desert',
         name='Desert',
+        emoji='\U0001f3dc\ufe0f',
         description='Hot and dry but full of treasures',
-        unlock_requirements=UnlockRequirements(level=10, price=500_000),
+        unlock_requirements=UnlockRequirements(level=10, coins=500_000),
         entry_price=1_000,
-        backdrop_path='assets/digging/backdrops/desert.png',
         layers=[
             Layer(
                 depth=0,
@@ -405,4 +425,171 @@ class Biomes:
             ),
         ],
         ore_hp_multiplier=3,
+    )
+
+
+class Backpack(NamedTuple):
+    name: str
+    key: str
+    emoji: str
+    description: str
+    capacity: int  # storage units
+    price: Price
+    min_prestige: int = 0
+
+    @property
+    def display(self) -> str:
+        return f'{self.emoji} {self.name}'
+    
+    def __hash__(self) -> int:
+        return hash(self.key)
+    
+    def __repr__(self) -> str:
+        return f'<Backpack key={self.key!r} name={self.name!r} capacity={self.capacity}>'
+
+
+class Backpacks:
+    standard_backpack = Backpack(
+        name='Standard Backpack',
+        key='standard_backpack',
+        emoji='<:standard_backpack:1375671517039558706>',
+        description='A standard backpack, good for most things.',
+        capacity=50,
+        price=Price(),
+    )
+
+    suitcase = Backpack(
+        name='Suitcase',
+        key='suitcase',
+        emoji='<:suitcase:1375671685914562560>',
+        description='The standard glossy blue suitcase',
+        capacity=100,
+        price=Price(coins=100_000),
+    )
+
+    duffel_bag = Backpack(
+        name='Duffel Bag',
+        key='duffel_bag',
+        emoji='<:duffel_bag:1375674850248757388>',
+        description='A reinforced duffel bag made designed for large capacities.',
+        capacity=200,
+        price=Price(coins=500_000),
+    )
+    
+    rucksack = Backpack(
+        name='Rucksack',
+        key='rucksack',
+        emoji='<:rucksack:1387686441710260285>',
+        description='A sturdy rucksack with a lot of space for your items.',
+        capacity=300,
+        price=Price(orbs=50),
+        min_prestige=1,
+    )
+    
+    void_backpack = Backpack(
+        name='Void Backpack',
+        key='void_backpack',
+        emoji='<:void_backpack:1387686432495239268>',
+        description='Sends items to the void to help you carry more on your back.',
+        capacity=500,
+        price=Price(orbs=200),
+        min_prestige=1,
+    )
+    
+    sack_of_holding = Backpack(
+        name='Sack of Holding',
+        key='sack_of_holding',
+        emoji='<:bag_of_holding:1387686449691885668>',
+        description='A magical sack that can hold a crazy amount of items.',
+        capacity=1_000,
+        price=Price(orbs=500),
+        min_prestige=2,
+    )
+
+
+class DrillSkin(NamedTuple):
+    name: str
+    key: str
+    emoji: str
+    description: str
+    price: Price = Price()
+    drill_level_required: int = 0
+    hp_multiplier: float = 1.0
+    battery_capacity_multiplier: float = 1.0
+    
+    def __repr__(self) -> str:
+        return f'<DrillSkin key={self.key!r} name={self.name!r}>'
+
+
+class DrillSkins:
+    standard = DrillSkin(
+        name='Standard Drill',
+        key='default',
+        emoji='<:drill:1386594758520082432>',
+        description='The default drill skin.',
+    )
+    
+    red = DrillSkin(
+        name='Red Drill',
+        key='red',
+        emoji='<:red_drill:1389475014666883084>',
+        description='Slightly more powerful than standard drills.',
+        price=Price(coins=250_000),
+        hp_multiplier=1.2,
+        battery_capacity_multiplier=1.2,
+    )
+    
+    blue = DrillSkin(
+        name='Blue Drill',
+        key='blue',
+        emoji='<:blue_drill:1389475590108741654>',
+        description='A royal blue drill with a sleek design.',
+        drill_level_required=5,
+        price=Price(orbs=100),
+        hp_multiplier=1.4,
+        battery_capacity_multiplier=1.4,
+    )
+    
+    silver = DrillSkin(
+        name='Silver Drill',
+        key='silver',
+        emoji='<:silver_drill:1389476203483762748>',
+        description='A strong, powerful, and shiny drill made of silver.',
+        drill_level_required=10,
+        price=Price(orbs=200),
+        hp_multiplier=1.7,
+        battery_capacity_multiplier=1.7,
+    )
+    
+    gold = DrillSkin(
+        name='Gold Drill',
+        key='gold',
+        emoji='<:gold_drill:1389476214468513894>',
+        description='Everything is better in gold, right?',
+        drill_level_required=15,
+        price=Price(orbs=300),
+        hp_multiplier=2.0,
+        battery_capacity_multiplier=2.0,
+    )
+    
+    diamond = DrillSkin(
+        name='Diamond Drill',
+        key='diamond',
+        emoji='<:diamond_drill:1389475579438567435>',
+        description='A drill made out of the hardest material on Earth.',
+        drill_level_required=20,
+        price=Price(orbs=500),
+        hp_multiplier=2.5,
+        battery_capacity_multiplier=2.5,
+    )
+    
+    plasma = DrillSkin(
+        name='Plasma Drill',
+        key='plasma',
+        emoji='<:plasma_drill:1389476228716822548>',
+        description='A drill that glows bright purple and ionizes anything beneath it.',
+        drill_level_required=25,
+        price=Price(orbs=1000),
+        hp_multiplier=3.0,
+        battery_capacity_multiplier=3.0,
     )

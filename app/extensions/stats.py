@@ -524,8 +524,9 @@ class Stats(Cog):
         embed.set_author(name=f"Balance: {user}", icon_url=user.avatar)
         embed.add_field(name=prestige_text, value=dedent(f"""
             - Wallet: {Emojis.coin} **{data.wallet:,}**
-            - Bank: {Emojis.coin} **{data.bank:,}**/{data.max_bank:,} *[{data.bank_ratio:.1%}]*
+            - Bank: {Emojis.coin} **{data.bank:,}**/{data.max_bank:,} ({data.bank_ratio:.1%})
             - Total: {Emojis.coin} **{data.wallet + data.bank:,}**
+            - Orbs: {Emojis.orb} **{data.orbs:,}**
         """))
         embed.set_thumbnail(url=user.avatar)
 
@@ -572,22 +573,24 @@ class Stats(Cog):
         embed.set_author(name=f"Level: {user}", icon_url=user.display_avatar.url)
 
         level, exp, requirement = data.level_data
-        extra = ''
+        extra = f'-# Next level-up: {Emojis.orb} +{max(level + 1, 5):,}'
         if multi := data.exp_multiplier_in_ctx(ctx) - 1:
-            extra = f'-# XP Multiplier: **+{multi:.1%}**'
+            extra = f'-# XP Multiplier: **+{multi:.1%}**\n{extra}'
 
         embed.add_field(
             name=f"Level {level:,}",
             value=f'{exp:,}/{requirement:,} XP ({exp / requirement:.1%})\n{progress_bar(exp / requirement)}\n' + extra,
+            inline=False,
         )
 
         not_earned = ((milestone, reward) for milestone, reward in LEVEL_REWARDS.items() if level < milestone)
         next_reward = min(not_earned, default=(None, None), key=lambda x: x[0])
         if ctx.author == user and next_reward[0]:
             milestone, reward = next_reward
+            reward = '\n'.join('-# - ' + line for line in reward.chunks)
             embed.add_field(
                 name=f'\U0001f3c5 Next Milestone: Level {milestone:,}',
-                value=f'Upon reaching this level, you will be rewarded:\n{reward}',
+                value=f'-# Upon reaching this level, you will be rewarded:\n{reward}',
                 inline=False,
             )
 

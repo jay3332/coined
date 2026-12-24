@@ -32,7 +32,7 @@ class Skill(Cog):
     @group(aliases={'skill', 'sk'}, hybrid=True, expand_subcommands=True)
     @simple_cooldown(2, 2)
     async def skills(self, ctx: Context, *, skill: query_skill = None) -> tuple[Paginator, Any] | None:
-        """View a dashboard of all of your skills, or information on a specific skill."""
+        """View a dashboard of all your skills, or information on a specific skill."""
         if skill is not None:
             await ctx.invoke(self.skills_view, skill=skill)
             return

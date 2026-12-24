@@ -5,10 +5,11 @@ from typing import Any, Awaitable, Callable, Protocol, TypeAlias, TYPE_CHECKING
 import discord
 
 from app.util.structures import TemporaryAttribute
+from config import Emojis
 
 if TYPE_CHECKING:
     from app.core.models import Command, Context, GroupCommand, HybridCommand, HybridGroupCommand
-    from app.util.types import TypedInteraction
+    from app.util.types import AsyncCallable, TypedInteraction
 
 AnyUser: TypeAlias = discord.User | discord.Member
 
@@ -212,3 +213,13 @@ class FollowUpButton(discord.ui.Button):
 
     async def callback(self, interaction: TypedInteraction) -> None:
         await interaction.response.send_message(self.text, ephemeral=True)
+
+
+class SimpleRefreshButton(discord.ui.Button):
+    def __init__(self, update_callback: Callable[[], Any] | AsyncCallable[[], Any]) -> None:
+        super().__init__(style=discord.ButtonStyle.secondary, emoji=Emojis.refresh)
+        self._update_callback = update_callback
+
+    async def callback(self, interaction: TypedInteraction) -> None:
+        await discord.utils.maybe_coroutine(self._update_callback)
+        await interaction.response.edit_message(view=self.view)

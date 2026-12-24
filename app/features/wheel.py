@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import random
 from asyncio import sleep
 from datetime import timedelta
@@ -14,7 +15,7 @@ from discord import ui
 from discord.utils import format_dt, utcnow
 
 from app.data.items import Item, Items, Reward
-from app.util.common import executor_function, image_url_from_emoji
+from app.util.common import executor_function, image_url_from_emoji, weighted_choice
 from app.util.types import TypedInteraction
 from app.util.views import UserLayoutView
 from config import Emojis
@@ -35,6 +36,18 @@ COIN_REWARDS: dict[int, int] = {
     20000: 10,
     50000: 4,
     100000: 2,
+}
+ORB_REWARDS: dict[int, int] = {
+    2: 60,
+    3: 70,
+    4: 60,
+    5: 50,
+    6: 30,
+    7: 20,
+    8: 10,
+    9: 5,
+    10: 3,
+    20: 2,
 }
 CRATE_REWARDS: dict[Item, int] = {
     Items.common_crate: 80,
@@ -185,6 +198,7 @@ class WheelActionRow(ui.ActionRow['WheelView']):
         self.parent: WheelContainer = parent
         self.wheel: Wheel = parent.wheel
         self.price_to_spin: int = 0
+        self.orbs_to_spin: int = 0
 
     def update(self) -> None:
         self.clear_items()
@@ -203,10 +217,15 @@ class WheelActionRow(ui.ActionRow['WheelView']):
                 self.price_to_spin = 5_000
             case 2:
                 self.price_to_spin = 50_000
+                self.orbs_to_spin = 10
             case 3:
                 self.price_to_spin = 500_000
+                self.orbs_to_spin = 40
             case 4:
                 self.price_to_spin = 5_000_000
+                self.orbs_to_spin = 80
+            case 5:
+                self.orbs_to_spin = 120
             case _:
                 self.spin.disabled = True
                 self.spin.emoji = None
@@ -215,6 +234,11 @@ class WheelActionRow(ui.ActionRow['WheelView']):
         if self.price_to_spin and not self.spin.disabled:
             self.spin.label = f'Spin for {self.price_to_spin:,} coins'
         self.add_item(self.spin)
+
+        if self.orbs_to_spin:
+            self.spin_for_orbs.label = f'Spin for {self.orbs_to_spin:,} orbs'
+            self.spin_for_orbs.disabled = False
+            self.add_item(self.spin_for_orbs)
 
     def set_disabled(self, disabled: bool) -> None:
         for btn in self.children:
@@ -259,8 +283,9 @@ class WheelActionRow(ui.ActionRow['WheelView']):
                 ephemeral=True,
             )
 
-        await self.view.record.add(wallet=-price)
-        await self._spin(interaction, lambda record: record.add(wheel_spins_this_cycle=1))
+        async with self.parent._spin_lock:
+            await self.view.record.add(wallet=-price)
+            await self._spin(interaction, lambda record: record.add(wheel_spins_this_cycle=1))
         if price:
             await interaction.followup.send(
                 f'Spent {Emojis.coin} **{price:,}** to spin the wheel.\n'
@@ -268,9 +293,29 @@ class WheelActionRow(ui.ActionRow['WheelView']):
                 ephemeral=True,
             )
 
+    @ui.button(label='Spin for Orbs!', emoji=Emojis.orb, style=discord.ButtonStyle.primary)
+    async def spin_for_orbs(self, interaction: TypedInteraction, _btn: ui.Button):
+        orbs_required = self.orbs_to_spin
+        if self.view.record.orbs < orbs_required:
+            return await interaction.response.send_message(
+                f'You need {Emojis.orb} **{orbs_required:,}** to spin the wheel, but you only have'
+                f' {Emojis.orb} **{self.view.record.orbs:,}**.',
+                ephemeral=True,
+            )
+
+        async with self.parent._spin_lock:
+            await self.view.record.add(orbs=-orbs_required)
+            await self._spin(interaction, lambda record: record.add(wheel_spins_this_cycle=1))
+        await interaction.followup.send(
+            f'Spent {Emojis.orb} **{orbs_required:,}** to spin the wheel.\n'
+            f'{Emojis.Expansion.standalone} You now have {Emojis.orb} **{self.view.record.orbs:,}**',
+            ephemeral=True,
+        )
+
     @ui.button(label='Spin again (Thanks for voting!)', style=discord.ButtonStyle.primary)
     async def vote_spin(self, interaction: TypedInteraction, _btn: ui.Button):
-        await self._spin(interaction, lambda record: record.update(redeemed_vote_wheel_spin=True))
+        async with self.parent._spin_lock:
+            await self._spin(interaction, lambda record: record.update(redeemed_vote_wheel_spin=True))
 
 
 class RefreshButton(ui.Button['WheelView']):
@@ -302,6 +347,7 @@ class WheelContainer(ui.Container['WheelView']):
         self.action_row = WheelActionRow(self)
         self.media_gallery = ui.MediaGallery(discord.MediaGalleryItem(media='attachment://wheel.gif'))
         self.add_item(self.action_row)  # just to make it aware of the view
+        self._spin_lock: asyncio.Lock = asyncio.Lock()
 
     @property
     def has_free_vote_spin(self) -> bool:
@@ -387,6 +433,8 @@ class WheelView(UserLayoutView):
         self.rewards: list[Reward] = []
         multiplier = self.record.coin_multiplier_in_ctx(self.ctx)
         self.rewards.extend(Reward(coins=round(coins * multiplier)) for coins in weighted_sample(2, COIN_REWARDS))
+        if random.random() < 0.4:
+            self.rewards[-1] = Reward(orbs=weighted_choice(ORB_REWARDS))
         self.rewards.extend(Reward(items={crate: 1}) for crate in weighted_sample(2, CRATE_REWARDS))
         self.rewards.extend(Reward(items={item: 1}) for item in weighted_sample(4, ITEM_REWARDS))
         random.shuffle(self.rewards)
