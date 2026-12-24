@@ -1,0 +1,3 @@
+-- Everyone who prestiged before orbs became a reward for it receives the orbs of all of their previous prestiges:
+-- 50 + 50 * prestige for each, i.e. 100 + 150 + 200 + ...
+UPDATE users SET orbs = orbs + 25 * prestige * (prestige + 3) WHERE prestige > 0;
