@@ -92,6 +92,17 @@ class GuideView(UserView):
         self._history: list[str] = []
         self.update_page(page or 'index')
 
+    @staticmethod
+    def _add_section(embed: discord.Embed, name: str, lines: list[str]) -> None:
+        """Adds a field, continuing in further ones if there are more characters than what fits into a single field."""
+        chunk = ''
+        for line in lines:
+            if len(chunk) + len(line) + 1 > 1024:
+                embed.add_field(name=name, value=chunk, inline=False)
+                name, chunk = '\u200b', ''
+            chunk += f'\n{line}' if chunk else line
+        embed.add_field(name=name, value=chunk, inline=False)
+
     @classmethod
     def walk_markdown(cls, ctx: Context, lines: list[str], page: GuidePage, embed: discord.Embed) -> None:
         index = 0
@@ -109,7 +120,7 @@ class GuideView(UserView):
             if line.startswith('##'):
                 if current:
                     if current_field is not None:
-                        embed.add_field(name=current_field, value='\n'.join(current), inline=False)
+                        cls._add_section(embed, current_field, current)
                     elif current:
                         embed.description = '\n'.join(current)
                     current = []
@@ -124,7 +135,7 @@ class GuideView(UserView):
             index += 1
 
         if current_field is not None:
-            embed.add_field(name=current_field, value='\n'.join(current), inline=False)
+            cls._add_section(embed, current_field, current)
         elif current:
             embed.description = '\n'.join(current)
 
