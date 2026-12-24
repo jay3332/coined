@@ -149,6 +149,8 @@ class DiggingCog(Cog, name='Digging'):
     async def dig_biomes_list(self, ctx: Context) -> CommandResponse:
         """View and browse a list of all biomes."""
         record = await ctx.fetch_author_record()
+        await record.digging_manager.wait_for_dependencies()
+
         view = BiomesView(ctx, record, browsing=None)
         yield view.container.update(), REPLY, NO_EXTRA
         await view.wait()
@@ -165,7 +167,7 @@ class DiggingCog(Cog, name='Digging'):
     async def dig_railgun(self, ctx: Context) -> CommandResponse:
         """View and upgrade your digging railgun!"""
         record = await ctx.fetch_author_record()
-        await record.digging_manager.wait()
+        await record.digging_manager.wait_for_dependencies()
 
         view = RailgunView(ctx)
         yield view, REPLY, NO_EXTRA
@@ -176,7 +178,7 @@ class DiggingCog(Cog, name='Digging'):
     async def dig_drills(self, ctx: Context) -> CommandResponse:
         """View and manage your digging drills."""
         record = await ctx.fetch_author_record()
-        await record.digging_manager.wait()
+        await record.digging_manager.wait_for_dependencies()
 
         view = DrillsView(ctx)
         await view.prepare()

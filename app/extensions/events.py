@@ -79,10 +79,12 @@ class EventsCog(Cog, name='Events'):
         )
         embed.set_author(name=ctx.author, icon_url=ctx.author.display_avatar)
         if itx := ctx.interaction:
-            app_command_display = (
-                ctx.bot.tree.get_app_command(itx.command.qualified_name).mention
-                if itx.command else 'N/A (invoked via component)'
-            )
+            if not itx.command:
+                app_command_display = 'N/A (invoked via component)'
+            elif app_command := ctx.bot.tree.get_app_command(itx.command.qualified_name):
+                app_command_display = app_command.mention
+            else:  # It was synced after the bot started
+                app_command_display = f'`/{itx.command.qualified_name}`'
             embed.add_field(
                 name='Invoked via interaction',
                 value=f'Interaction ID: {itx.id}\nApplication Command: {app_command_display}',
