@@ -278,7 +278,7 @@ class CrashView(UserView):
             return f'\U0001f4a5 {player.user.mention} lost {Emojis.coin} **{player.bet:,}**'
 
         auto = f' \u2022 auto **{player.auto:.2f}x**' if player.auto else ''
-        return f'{Emojis.space} {player.user.mention} bet {Emojis.coin} **{player.bet:,}**{auto}'
+        return f'- {player.user.mention} bet {Emojis.coin} **{player.bet:,}**{auto}'
 
     def build_embed(self, multiplier: float | None = None, *, finished: bool = False) -> discord.Embed:
         embed = discord.Embed(color=Colors.primary, timestamp=self.ctx.now)
@@ -287,7 +287,7 @@ class CrashView(UserView):
         if multiplier is None:
             embed.description = (
                 f'Starting {discord.utils.format_dt(self.lobby_ends_at, "R")}\n'
-                'The multiplier keeps rising until it crashes. Cash out before it does, or lose your bet!'
+                'Cash out before the multiplier crashes!'
             )
         elif finished:
             survived = all(player.cashed_out_at is not None for player in self.players.values())
