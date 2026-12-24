@@ -251,16 +251,17 @@ class Admin(Cog):
         await record.inventory_manager.add_item(item, quantity)
         return f'{verb} {item.get_sentence_chunk(abs(quantity))} {preposition} {user}\'s inventory.', REPLY
 
-    @developer.command('addxp', aliases={'add-xp', 'xp', 'spawnxp'})
+    @developer.command('addxp', aliases={'add-xp', 'xp', 'spawnxp', 'spawn-xp'})
     async def dev_add_xp(
         self, ctx: Context, user: discord.User | discord.Object | None = None, *, xp: RichInteger
     ) -> CommandResponse:
-        """Adds XP to a user."""
+        """Adds XP to a user. Their XP multiplier applies to this."""
         user = user or ctx.author
         record = await ctx.db.get_user_record(user.id)
 
+        previous = record.total_exp
         await record.add_exp(xp)
-        return f'Added **{xp:,} XP** to {user}.', REPLY
+        return f'Added **{record.total_exp - previous:,} XP** to {user}. They are now level **{record.level:,}**.', REPLY
 
     @developer.command('addorbs', aliases={'add-orbs', 'orbs', 'spawnorbs', 'spawn-orbs', 'orbs', 'orb'})
     async def dev_add_orbs(
