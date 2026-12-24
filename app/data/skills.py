@@ -78,13 +78,14 @@ class RobberyTrainingButton(discord.ui.Button['RobberyTrainingView']):
         self._user: AnyUser | None = user
 
     async def callback(self, interaction: discord.Interaction[Bot]) -> None:
+        view = self.view  # Removing this item from the view would unset it
         if self._user and interaction.user != self._user:
             return await interaction.response.send_message('Nope', ephemeral=True)
 
-        self.view.entered += str(self.digit)
-        self.view.update()
+        view.entered += str(self.digit)
+        view.update()
 
-        await interaction.response.edit_message(embed=self.view.embed, view=self.view)
+        await interaction.response.edit_message(embed=view.embed, view=view)
 
 
 # This is the exact same as PlaceholderKeypadButton, but with different types for the sake of type checking.
@@ -171,28 +172,29 @@ class DefenseTrainingButton(discord.ui.Button['DefenseTrainingView']):
         super().__init__(label=self.action, emoji=emoji)
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        self.view.choice = self.action
+        view = self.view  # Removing this item from the view would unset it
+        view.choice = self.action
 
-        match self.view.action, self.action:
+        match view.action, self.action:
             case 'Punch', 'Duck!':
-                self.view._is_correct = True
+                view._is_correct = True
             case 'Kick', 'Jump!':
-                self.view._is_correct = True
+                view._is_correct = True
             case 'Low Punch' | 'High Kick', 'Block!':
-                self.view._is_correct = True
+                view._is_correct = True
             case _:
-                self.view._is_correct = False
+                view._is_correct = False
 
-        for button in self.view.children:
+        for button in view.children:
             assert isinstance(button, discord.ui.Button)
 
             if button.label == self.action:
-                button.style = discord.ButtonStyle.success if self.view._is_correct else discord.ButtonStyle.danger
+                button.style = discord.ButtonStyle.success if view._is_correct else discord.ButtonStyle.danger
 
             button.disabled = True
 
-        await interaction.response.edit_message(view=self.view)
-        self.view.stop()
+        await interaction.response.edit_message(view=view)
+        view.stop()
 
 
 class DefenseTrainingView(UserView):

@@ -29,8 +29,9 @@ class GuidePageSelect(discord.ui.Select['GuideView']):
             )
 
     async def callback(self, interaction: TypedInteraction) -> None:
-        self.view.update_page(self.values[0])
-        await interaction.response.edit_message(embed=self.view.render(), view=self.view)
+        view = self.view  # Removing this item from the view would unset it
+        view.update_page(self.values[0])
+        await interaction.response.edit_message(embed=view.render(), view=view)
 
 
 class PageRedirectButton(discord.ui.Button['GuideView']):
@@ -39,8 +40,9 @@ class PageRedirectButton(discord.ui.Button['GuideView']):
         self.source = redirect.page
 
     async def callback(self, interaction: TypedInteraction) -> None:
-        self.view.update_page(self.source)
-        await interaction.response.edit_message(embed=self.view.render(), view=self.view)
+        view = self.view  # Removing this item from the view would unset it
+        view.update_page(self.source)
+        await interaction.response.edit_message(embed=view.render(), view=view)
 
 
 class AllCommandsButton(discord.ui.Button['GuideView']):
@@ -48,8 +50,9 @@ class AllCommandsButton(discord.ui.Button['GuideView']):
         super().__init__(label='View All Commands', style=discord.ButtonStyle.primary, row=2)
 
     async def callback(self, interaction: TypedInteraction) -> None:
-        self.view.ctx.interaction = interaction
-        await self.view.ctx.send_help()
+        view = self.view  # Removing this item from the view would unset it
+        view.ctx.interaction = interaction
+        await view.ctx.send_help()
 
 
 class BackButton(discord.ui.Button['GuideView']):
@@ -57,9 +60,10 @@ class BackButton(discord.ui.Button['GuideView']):
         super().__init__(label='Back', style=discord.ButtonStyle.danger, row=1)
 
     async def callback(self, interaction: TypedInteraction) -> None:
-        self.view._history.pop()
-        self.view.update_page(self.view._history[-1], back=True)
-        await interaction.response.edit_message(embed=self.view.render(), view=self.view)
+        view = self.view  # Removing this item from the view would unset it
+        view._history.pop()
+        view.update_page(view._history[-1], back=True)
+        await interaction.response.edit_message(embed=view.render(), view=view)
 
 
 class HelpRedirectButton(discord.ui.Button['GuideView']):
@@ -68,8 +72,9 @@ class HelpRedirectButton(discord.ui.Button['GuideView']):
         self.entity = redirect.entity
 
     async def callback(self, interaction: TypedInteraction) -> None:
-        self.view.ctx.interaction = interaction
-        await self.view.ctx.send_help(self.entity)
+        view = self.view  # Removing this item from the view would unset it
+        view.ctx.interaction = interaction
+        await view.ctx.send_help(self.entity)
 
 
 class GuideView(UserView):

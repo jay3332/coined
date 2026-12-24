@@ -22,11 +22,11 @@ class AnyUserView(Protocol):
 
 class OwnerBypassButton(discord.ui.Button[AnyUserView]):
     def __init__(self, parent: AnyUserView) -> None:
-        self.parent: AnyUserView = parent
+        self.host: AnyUserView = parent
         super().__init__(style=discord.ButtonStyle.primary, label='Enable Owner Bypass')
 
     async def callback(self, interaction: TypedInteraction) -> None:
-        self.parent._user_view_owner_bypass = True
+        self.host._user_view_owner_bypass = True
         await interaction.response.edit_message(content='Enabled owner bypass. You may now use the view.', view=None)
 
 

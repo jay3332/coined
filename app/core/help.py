@@ -70,7 +70,8 @@ class CogSelect(discord.ui.Select[PaginatorView]):
         return embed
 
     async def callback(self, interaction: TypedInteraction) -> None:
-        ctx = self.view.paginator.ctx
+        view = self.view  # Removing this item from the view would unset it
+        ctx = view.paginator.ctx
 
         try:
             cog = self.cog_mapping[self.values[0]]
@@ -82,7 +83,7 @@ class CogSelect(discord.ui.Select[PaginatorView]):
             paginator = Paginator(
                 ctx,
                 FieldBasedFormatter(embed, self.get_command_fields(ctx, cog), page_in_footer=True),
-                center_button=self.view._center_button,
+                center_button=view._center_button,
                 other_components=[CogSelect(self.mapping, default=cog), *LINKS(ctx.bot)],
                 row=1,
             )
@@ -119,28 +120,29 @@ class CenterButton(discord.ui.Button[PaginatorView]):
         return embed
 
     async def callback(self, interaction: TypedInteraction) -> None:
+        view = self.view  # Removing this item from the view would unset it
         self._active = not self._active
 
         if self._active:
             self._old_embed_store = interaction.message.embeds
 
-            for button in self.view.children:
+            for button in view.children:
                 if isinstance(button, CenterButton) or not isinstance(button, discord.ui.Button):
                     continue
 
                 self._old_button_store[button] = button.disabled
                 button.disabled = True
 
-            await interaction.response.edit_message(embed=self.get_embed(self.ctx), view=self.view)
+            await interaction.response.edit_message(embed=self.get_embed(self.ctx), view=view)
 
         else:
-            for button in self.view.children:
+            for button in view.children:
                 if not isinstance(button, discord.ui.Button):
                     continue
 
                 button.disabled = self._old_button_store.get(button, False)
 
-            await interaction.response.edit_message(embeds=self._old_embed_store, view=self.view)
+            await interaction.response.edit_message(embeds=self._old_embed_store, view=view)
 
 
 LINKS = lambda bot: (

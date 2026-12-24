@@ -501,7 +501,7 @@ class EquipPetSelect(ui.Select):
         self.ctx: Context = ctx
         self.record: UserRecord = record
         self.pets: PetManager = record.pet_manager
-        self.parent: ActivePetsContainer | None = parent
+        self.host: ActivePetsContainer | None = parent
 
         for pet, record in self.pets.cached.items():
             self.add_option(
@@ -547,8 +547,9 @@ class EquipPetSelect(ui.Select):
             replace_interaction='next_interaction',
         ):
             # if the user doesn't confirm, we need to reset the select menu
-            self.view.clear_items()
-            self.view.add_item(self)
+            view = self.view  # Clearing the view unsets it
+            view.clear_items()
+            view.add_item(self)
             return await getattr(self.ctx, 'next_interaction').response.edit_message(
                 content='Looks like we won\'t be swapping pets today.',
                 view=None,
@@ -563,8 +564,8 @@ class EquipPetSelect(ui.Select):
             for pet in removed:
                 await self.pets.cached[pet].update(equipped=False, connection=conn)
 
-        if self.parent:
-            await self.parent.update()
+        if self.host:
+            await self.host.update()
         self.disabled = True
 
         view = discord.ui.View().add_item(StaticCommandButton(
@@ -576,8 +577,8 @@ class EquipPetSelect(ui.Select):
             content=f'Successfully updated your equipped pets using **{operations / 2}** pet swaps.\n-# {out}\n',
             view=view,
         )
-        if self.parent:
-            await self.ctx.maybe_edit(view=self.parent.view)
+        if self.host:
+            await self.ctx.maybe_edit(view=self.host.view)
 
 
 class EquipMorePets(discord.ui.Button):
@@ -606,13 +607,13 @@ class UnequipButton(StaticCommandButton):
             label='Unequip',
             style=discord.ButtonStyle.secondary,
         )
-        self.parent = container
+        self.host = container
 
     async def callback(self, interaction: TypedInteraction) -> None:
         self.original: discord.Message = interaction.message
         await super().callback(interaction)
 
-        await self.parent.update()
+        await self.host.update()
         await self.original.edit(view=self.view)
 
 
@@ -716,13 +717,14 @@ class HuntMissButton(discord.ui.Button['HuntView']):
         self.ctx = ctx
 
     async def callback(self, itx: TypedInteraction) -> None:
+        view = self.view  # Removing this item from the view would unset it
         self.style = discord.ButtonStyle.red
-        self.view.finish()
+        view.finish()
 
-        self.view.followup_view.add_item(HuntHelpButton(self.ctx))
-        await itx.response.edit_message(view=self.view)
+        view.followup_view.add_item(HuntHelpButton(self.ctx))
+        await itx.response.edit_message(view=view)
         await itx.followup.send(
-            'You missed the pet and it ran away! Better aim next time.', view=self.view.followup_view,
+            'You missed the pet and it ran away! Better aim next time.', view=view.followup_view,
         )
 
 
@@ -732,20 +734,21 @@ class HuntBombButton(discord.ui.Button['HuntView']):
         self.net = net
 
     async def callback(self, itx: TypedInteraction) -> None:
+        view = self.view  # Removing this item from the view would unset it
         self.style = discord.ButtonStyle.red
-        self.view.finish()
+        view.finish()
 
         lost = f'lost your {self.net.get_display_name(bold=True)} and ' if self.net else ''
-        async with self.view.ctx.db.acquire() as conn:
-            await self.view.record.inventory_manager.add_item(self.net, -1, connection=conn)
-            await self.view.record.make_dead(
+        async with view.ctx.db.acquire() as conn:
+            await view.record.inventory_manager.add_item(self.net, -1, connection=conn)
+            await view.record.make_dead(
                 reason='A bomb exploded in your hand while hunting, killing you instantly.', connection=conn,
             )
 
-        await itx.response.edit_message(view=self.view)
+        await itx.response.edit_message(view=view)
         await itx.followup.send(
             f'{self.emoji} You clicked the bomb and you explode. You {lost}died.',
-            view=self.view.followup_view,
+            view=view.followup_view,
         )
 
 
@@ -755,8 +758,9 @@ class HuntTargetButton(discord.ui.Button['HuntView']):
         self.pet = pet
 
     async def callback(self, itx: TypedInteraction) -> None:
+        view = self.view  # Removing this item from the view would unset it
         self.style = discord.ButtonStyle.green
-        self.view.finish()
+        view.finish()
 
         embed = discord.Embed(color=Colors.success)
         embed.set_author(name=f'{itx.user.name}: Caught a pet!', icon_url=itx.user.avatar)
@@ -766,7 +770,7 @@ class HuntTargetButton(discord.ui.Button['HuntView']):
             f'*{self.pet.description}*'
         )
 
-        pets = await self.view.record.pet_manager.wait()
+        pets = await view.record.pet_manager.wait()
         if pet_record := pets.cached.get(self.pet):
             previous_level = pet_record.level
 
@@ -797,26 +801,26 @@ class HuntTargetButton(discord.ui.Button['HuntView']):
             if abilities := self.pet.abilities:
                 embed.add_field(name=f'\U0001f3c3\u200d\u2642\ufe0f Active Abilities', value=abilities(0), inline=False)
 
-        embed.set_footer(text=f'Use {self.view.ctx.clean_prefix}pets info {self.pet.key} to see more details!')
-        await itx.response.edit_message(view=self.view)
+        embed.set_footer(text=f'Use {view.ctx.clean_prefix}pets info {self.pet.key} to see more details!')
+        await itx.response.edit_message(view=view)
 
-        self.view.followup_view.add_item(StaticCommandButton(
-            command=self.view.ctx.bot.get_command('pets equip'),
+        view.followup_view.add_item(StaticCommandButton(
+            command=view.ctx.bot.get_command('pets equip'),
             command_kwargs=dict(pet=self.pet),
             label='Equip Pet',
             style=discord.ButtonStyle.primary,
             row=0,
         ))
-        self.view.followup_view.add_item(StaticCommandButton(
-            command=self.view.ctx.bot.get_command('pets info'),
+        view.followup_view.add_item(StaticCommandButton(
+            command=view.ctx.bot.get_command('pets info'),
             command_kwargs=dict(pet=self.pet),
             label='View Pet Info',
             style=discord.ButtonStyle.secondary,
             row=0,
         ))
-        await itx.followup.send(embed=embed, view=self.view.followup_view)
+        await itx.followup.send(embed=embed, view=view.followup_view)
 
-        quests = await self.view.record.quest_manager.wait()
+        quests = await view.record.quest_manager.wait()
         if quest := quests.get_active_quest(QuestTemplates.catch_pets):
             await quest.add_progress(1)
         if quest := quests.get_active_quest(QuestTemplates.catch_specific_pet):
@@ -862,12 +866,13 @@ class FeedPetButton(discord.ui.Button['FeedView']):
         self.entry = entry
 
     async def callback(self, interaction: TypedInteraction) -> None:
-        if self.view.entry == self.entry:
+        view = self.view  # Removing this item from the view would unset it
+        if view.entry == self.entry:
             return await interaction.response.defer()
 
-        self.view.entry = self.entry
-        self.view.update_view()
-        await interaction.response.edit_message(embeds=self.view.make_embeds(), view=self.view)
+        view.entry = self.entry
+        view.update_view()
+        await interaction.response.edit_message(embeds=view.make_embeds(), view=view)
 
 
 class SearchItemModal(discord.ui.Modal):

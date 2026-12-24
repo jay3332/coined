@@ -192,10 +192,10 @@ class RefreshBalanceButton(discord.ui.Button):
 class RefreshInventoryButton(discord.ui.Button):
     def __init__(self, parent: InventoryContainer) -> None:
         super().__init__(style=discord.ButtonStyle.secondary, emoji=Emojis.refresh)
-        self.parent = parent
+        self.host = parent
 
     async def callback(self, interaction: TypedInteraction) -> Any:
-        self.parent.update()
+        self.host.update()
         await interaction.response.edit_message(view=self.view)
 
 
@@ -210,7 +210,7 @@ class InventorySortBy(discord.ui.Select['InventoryView']):
                 discord.SelectOption(label='Sort by Quantity Owned', value='quantity'),
             ],
         )
-        self.parent = parent
+        self.host = parent
 
     @property
     def value(self) -> str:
@@ -219,8 +219,8 @@ class InventorySortBy(discord.ui.Select['InventoryView']):
         return self.values[0]
 
     async def callback(self, interaction: TypedInteraction) -> Any:
-        self.parent.recompute_entries()
-        self.parent.update()
+        self.host.recompute_entries()
+        self.host.update()
         await interaction.response.edit_message(view=self.view)
 
 
@@ -238,11 +238,11 @@ class InventoryFilterByRarity(discord.ui.Select['InventoryView']):
             min_values=0,
             max_values=len(ItemRarity),
         )
-        self.parent = parent
+        self.host = parent
 
     async def callback(self, interaction: TypedInteraction) -> Any:
-        self.parent.recompute_entries()
-        self.parent.update()
+        self.host.recompute_entries()
+        self.host.update()
         await interaction.response.edit_message(view=self.view)
 
 
@@ -260,11 +260,11 @@ class InventoryFilterByType(discord.ui.Select['InventoryView']):
             min_values=0,
             max_values=len(ItemType),
         )
-        self.parent = parent
+        self.host = parent
 
     async def callback(self, interaction: TypedInteraction) -> Any:
-        self.parent.recompute_entries()
-        self.parent.update()
+        self.host.recompute_entries()
+        self.host.update()
         await interaction.response.edit_message(view=self.view)
 
 
@@ -282,44 +282,44 @@ class InventoryFilterByFunction(discord.ui.Select['InventoryView']):
             min_values=0,
             max_values=5,
         )
-        self.parent = parent
+        self.host = parent
 
     async def callback(self, interaction: TypedInteraction) -> Any:
-        self.parent.recompute_entries()
-        self.parent.update()
+        self.host.recompute_entries()
+        self.host.update()
         await interaction.response.edit_message(view=self.view)
 
 
 class InventoryToggleRow(discord.ui.ActionRow['InventoryView']):
     def __init__(self, parent: InventoryContainer) -> None:
         super().__init__()
-        self.parent = parent
+        self.host = parent
 
     def update(self) -> None:
         self.clear_items()
         self.add_item(self.toggle_compact).add_item(self.toggle_filters)
-        if self.parent._show_filters:
+        if self.host._show_filters:
             self.add_item(self.clear_filters)
 
     @discord.ui.button(label='Compact View')
     async def toggle_compact(self, interaction: TypedInteraction, button: discord.ui.Button) -> Any:
-        self.parent._compact_view = not self.parent._compact_view
-        button.label = 'Cozy View' if self.parent._compact_view else 'Compact View'
-        self.parent.update()
+        self.host._compact_view = not self.host._compact_view
+        button.label = 'Cozy View' if self.host._compact_view else 'Compact View'
+        self.host.update()
         await interaction.response.edit_message(view=self.view)
 
     @discord.ui.button(label='Show Filters')
     async def toggle_filters(self, interaction: TypedInteraction, button: discord.ui.Button) -> Any:
-        self.parent._show_filters = not self.parent._show_filters
-        button.label = 'Hide Filters' if self.parent._show_filters else 'Show Filters'
-        self.parent.update()
+        self.host._show_filters = not self.host._show_filters
+        button.label = 'Hide Filters' if self.host._show_filters else 'Show Filters'
+        self.host.update()
         await interaction.response.edit_message(view=self.view)
 
     @discord.ui.button(label='Clear Filters', style=discord.ButtonStyle.danger)
     async def clear_filters(self, interaction: TypedInteraction, _) -> Any:
-        self.parent.reset_filters()
-        self.parent.recompute_entries()
-        self.parent.update()
+        self.host.reset_filters()
+        self.host.recompute_entries()
+        self.host.update()
         await interaction.response.edit_message(view=self.view)
 
 

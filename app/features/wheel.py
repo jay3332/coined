@@ -208,7 +208,7 @@ class WheelActionRow(ui.ActionRow['WheelView']):
 
     def __init__(self, parent: WheelContainer) -> None:
         super().__init__()
-        self.parent: WheelContainer = parent
+        self.host: WheelContainer = parent
         self.wheel: Wheel = parent.wheel
         self.price_to_spin: int | None = 0
         self.orbs_to_spin: int | None = None
@@ -218,7 +218,7 @@ class WheelActionRow(ui.ActionRow['WheelView']):
     def update(self) -> None:
         self.clear_items()
         total_spins = self.view.record.wheel_spins_this_cycle
-        if total_spins and self.parent.has_free_vote_spin:
+        if total_spins and self.host.has_free_vote_spin:
             self.add_item(self.vote_spin)
             return
 
@@ -248,7 +248,7 @@ class WheelActionRow(ui.ActionRow['WheelView']):
         for btn in self.children:
             if isinstance(btn, ui.Button):
                 btn.disabled = disabled
-        self.parent.refresh_button.disabled = disabled
+        self.host.refresh_button.disabled = disabled
 
     async def _claim_spin(self, *, voted: bool, price: int, orbs: int, expected_spins: int) -> Reward | None:
         """Takes the price of a spin and gives its reward. Returns ``None`` if this spin is not available anymore."""
@@ -261,7 +261,7 @@ class WheelActionRow(ui.ActionRow['WheelView']):
                 await conn.fetchrow('SELECT * FROM users WHERE user_id = $1 FOR UPDATE', record.user_id),
             )
             if voted:
-                if not self.parent.has_free_vote_spin:
+                if not self.host.has_free_vote_spin:
                     return None
                 await record.update(redeemed_vote_wheel_spin=True, connection=conn)
             else:
@@ -284,7 +284,7 @@ class WheelActionRow(ui.ActionRow['WheelView']):
         await interaction.response.defer()
         reward = await self._claim_spin(voted=voted, price=price or 0, orbs=orbs or 0, expected_spins=expected_spins)
         if reward is None:
-            await self.parent.update()
+            await self.host.update()
             await interaction.edit_original_response(view=self.view)
             await interaction.followup.send('This wheel was outdated, so I\'ve refreshed it.', ephemeral=True)
             return False
@@ -305,7 +305,7 @@ class WheelActionRow(ui.ActionRow['WheelView']):
         finally:
             self.set_disabled(False)
 
-        await self.parent.update()
+        await self.host.update()
         try:
             await interaction.edit_original_response(
                 view=self.view,
@@ -383,10 +383,10 @@ class WheelActionRow(ui.ActionRow['WheelView']):
 class RefreshButton(ui.Button['WheelView']):
     def __init__(self, parent: WheelContainer) -> None:
         super().__init__(emoji=Emojis.refresh, style=discord.ButtonStyle.secondary)
-        self.parent: WheelContainer = parent
+        self.host: WheelContainer = parent
 
     async def callback(self, interaction: TypedInteraction) -> None:
-        await self.parent.update()
+        await self.host.update()
         await interaction.response.edit_message(view=self.view)
 
 

@@ -230,36 +230,37 @@ CommentaryEntry: TypeAlias = (
 class AbilityButton(discord.ui.Button):
     def __init__(self, parent: BattleView, *, player: Player, target: Player, ability: Ability, level: int) -> None:
         super().__init__(style=discord.ButtonStyle.blurple, label=ability.name, emoji=ability.emoji)
-        self.parent = parent
+        self.host = parent
         self.player = player
         self.target = target
         self.ability = ability
         self.level = level
 
     async def callback(self, interaction: TypedInteraction) -> None:
+        view = self.view  # Removing this item from the view would unset it
         if not interaction.user == self.player.user:
             return await interaction.response.send_message('It is not your turn.', ephemeral=True)
 
-        if not await self.parent.ability_check(interaction):
+        if not await self.host.ability_check(interaction):
             return
 
         ctx = BattleContext(
-            battle=self.parent, player=self.player, target=self.target, ability=self.ability, level=self.level,
+            battle=self.host, player=self.player, target=self.target, ability=self.ability, level=self.level,
             metadata=self.player.ability_metadata[self.ability],
         )
         await self.ability.dispatch(ctx)
-        self.parent.check_winner()
+        self.host.check_winner()
 
-        if not self.parent.is_finished():
-            await self.parent.advance(self.player)
+        if not self.host.is_finished():
+            await self.host.advance(self.player)
 
-        if self.parent.is_finished() or self.player.hp <= 0 or self.player.stamina <= 0:
-            for button in self.view.children:
+        if self.host.is_finished() or self.player.hp <= 0 or self.player.stamina <= 0:
+            for button in view.children:
                 if isinstance(button, AbilityButton):
                     button.disabled = True
 
-        embeds = self.parent.get_player_embeds(self.player)
-        await interaction.response.edit_message(content=self.parent.content, embeds=embeds, view=self.view)
+        embeds = self.host.get_player_embeds(self.player)
+        await interaction.response.edit_message(content=self.host.content, embeds=embeds, view=view)
 
 
 class BattleView(discord.ui.View):

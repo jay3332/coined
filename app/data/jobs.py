@@ -432,45 +432,45 @@ async def tic_tac_toe(ctx: Context, embed: discord.Embed, _job: Job) -> discord.
 class SlidingGameButton(discord.ui.Button['SlidingGame']):
     def __init__(self, parent: SlidingGame, *, index: int, row: int) -> None:
         super().__init__()
-        self.parent: SlidingGame = parent
+        self.host: SlidingGame = parent
         self.index = index
         self.row = row
         self.update()
 
     @property
     def value(self) -> int | None:
-        return self.parent.board[self.index]
+        return self.host.board[self.index]
 
     def update(self) -> None:
         self.label = str(self.value) if self.value is not None else '\u200b'
         self.style = discord.ButtonStyle.primary if self.value is not None else discord.ButtonStyle.secondary
-        empty_index = self.parent.board.index(None)
+        empty_index = self.host.board.index(None)
 
-        on_row = self.index // self.parent._width == empty_index // self.parent._width
+        on_row = self.index // self.host._width == empty_index // self.host._width
         has_empty_neighbor = self.value is not None and (
             self.index - 1 == empty_index and on_row
             or self.index + 1 == empty_index and on_row
-            or self.index - self.parent._width == empty_index
-            or self.index + self.parent._width == empty_index
+            or self.index - self.host._width == empty_index
+            or self.index + self.host._width == empty_index
         )
         # disable if not neighbors with empty cell
         self.disabled = not has_empty_neighbor
 
     async def callback(self, interaction: TypedInteraction) -> None:
-        board = self.parent.board
+        board = self.host.board
         empty_index = board.index(None)
         board[self.index], board[empty_index] = board[empty_index], board[self.index]
         # update self and surrounding buttons
-        for button in self.parent.children:
+        for button in self.host.children:
             button.update()  # type: ignore
 
-        if board == self.parent.goal:
-            for button in self.parent.children:
+        if board == self.host.goal:
+            for button in self.host.children:
                 button.disabled = True
-            self.parent.winner = True
-            self.parent.stop()
+            self.host.winner = True
+            self.host.stop()
 
-        await interaction.response.edit_message(view=self.parent)
+        await interaction.response.edit_message(view=self.host)
 
 
 class SlidingGame(UserView):

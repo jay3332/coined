@@ -82,11 +82,12 @@ class ScratchButton(discord.ui.Button['ScratchView']):
         super().__init__(style=discord.ButtonStyle.secondary, row=row, label='\u200b')
 
     async def callback(self, interaction: TypedInteraction) -> None:
+        view = self.view  # Removing this item from the view would unset it
         if self.scratched:
             return await interaction.response.defer()
 
         self.scratched = self.disabled = True
-        self.view.scratches -= 1
+        view.scratches -= 1
 
         match self.cell, self.info:
             case ScratchCell.empty, _:
@@ -94,24 +95,24 @@ class ScratchButton(discord.ui.Button['ScratchView']):
             case ScratchCell.lose, _:
                 message = f'{self.info.emoji} You scratched a skull and you lose your bet.'
             case _, info:
-                self.view.multiplier += info.profit
-                message = f'Scratched {info.emoji} {Emojis.arrow} {Emojis.coin} **+{self.view.bet * info.profit:,.0f}** (+{info.profit:.0%})'
+                view.multiplier += info.profit
+                message = f'Scratched {info.emoji} {Emojis.arrow} {Emojis.coin} **+{view.bet * info.profit:,.0f}** (+{info.profit:.0%})'
             case _:
                 raise
 
         self.emoji = self.info.emoji
         self.style = self.info.style
 
-        self.view.description.append(f'{5 - self.view.scratches}. {message}')
-        self.view.update_embed(self.cell)
+        view.description.append(f'{5 - view.scratches}. {message}')
+        view.update_embed(self.cell)
 
         if self.cell is ScratchCell.lose:
-            self.view.multiplier = 0
-            await self.view.finish('You scratched off a skull emoji.')
-        elif self.view.scratches <= 0:
-            await self.view.finish('You did not scratch off any profitable cells.')
+            view.multiplier = 0
+            await view.finish('You scratched off a skull emoji.')
+        elif view.scratches <= 0:
+            await view.finish('You did not scratch off any profitable cells.')
 
-        await interaction.response.edit_message(embed=self.view.embed, view=self.view)
+        await interaction.response.edit_message(embed=view.embed, view=view)
 
 
 class ScratchView(CasinoGameView):
@@ -638,19 +639,20 @@ class MinesGemButton(discord.ui.Button['MinesView']):
         self.disabled = True
 
     async def callback(self, interaction: TypedInteraction) -> None:
+        view = self.view  # Removing this item from the view would unset it
         if self.revealed:
             return await interaction.response.defer()
 
-        self.view.gems += 1
+        view.gems += 1
         self.reveal()
-        self.view.cash_out.disabled = False
+        view.cash_out.disabled = False
 
-        if self.view.gems >= self.view.max_gems:
-            await self.view.cash_out.callback(interaction)
+        if view.gems >= view.max_gems:
+            await view.cash_out.callback(interaction)
         else:
-            embed = self.view.base_embed
-            embed.add_field(name='Return', value=self.view.return_expansion, inline=False)
-            await interaction.response.edit_message(embed=embed, view=self.view)
+            embed = view.base_embed
+            embed.add_field(name='Return', value=view.return_expansion, inline=False)
+            await interaction.response.edit_message(embed=embed, view=view)
 
 
 class MinesSkullButton(discord.ui.Button['MinesView']):
@@ -663,20 +665,21 @@ class MinesSkullButton(discord.ui.Button['MinesView']):
         self.disabled = True
 
     async def callback(self, interaction: TypedInteraction) -> None:
-        self.view.lost = True
-        self.view.stop()
-        self.view.reveal_all()
+        view = self.view  # Removing this item from the view would unset it
+        view.lost = True
+        view.stop()
+        view.reveal_all()
 
-        embed = self.view.base_embed
+        embed = view.base_embed
         embed.description = ''
         embed.add_field(name='You hit a mine!', inline=False, value=(
-            f'You lost {Emojis.coin} **{self.view.bet:,}**.\n'
-            f'{Emojis.Expansion.single} You now have {Emojis.coin} **{self.view.record.wallet:,}**.'
+            f'You lost {Emojis.coin} **{view.bet:,}**.\n'
+            f'{Emojis.Expansion.single} You now have {Emojis.coin} **{view.record.wallet:,}**.'
         ))
         embed.colour = Colors.error
 
-        await _handle_quests(self.view.ctx, self.view.record, bet=self.view.bet)
-        await interaction.response.edit_message(embed=embed, view=self.view)
+        await _handle_quests(view.ctx, view.record, bet=view.bet)
+        await interaction.response.edit_message(embed=embed, view=view)
 
 
 class MinesView(CasinoGameView):

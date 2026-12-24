@@ -315,7 +315,7 @@ class UnlockBackpack(ui.Button['BackpacksView']):
 
 class BackpacksContainer(ui.Container['BackpacksView'], EntryNavigableItem[Backpack]):
     def __init__(self, parent: BackpacksView) -> None:
-        self.parent: BackpacksView = parent
+        self.host: BackpacksView = parent
         self.record: UserRecord = parent.ctx.db.get_user_record(parent.ctx.author.id, fetch=False)
 
         ui.Container.__init__(self)
@@ -382,7 +382,7 @@ class BackpacksContainer(ui.Container['BackpacksView'], EntryNavigableItem[Backp
 
     @property
     def ctx(self) -> Context:
-        return self.parent.ctx
+        return self.host.ctx
 
 
 class BackpacksView(UserLayoutView):
@@ -413,12 +413,12 @@ class MakeDefaultBiomeButton(ui.Button):
 class UnlockBiomeButton(ui.Button['BiomesView']):
     def __init__(self, parent: BiomesContainer, biome: Biome) -> None:
         super().__init__()
-        self.parent: BiomesContainer = parent
+        self.host: BiomesContainer = parent
         self.biome: Biome = biome
         self.update()
 
     def update(self) -> None:
-        record = self.parent.record
+        record = self.host.record
         req = self.biome.unlock_requirements
         # eligible to buy?
         if record.prestige >= req.prestige and record.level >= req.level:
@@ -432,9 +432,9 @@ class UnlockBiomeButton(ui.Button['BiomesView']):
             self.disabled = True
 
     async def callback(self, interaction: TypedInteraction) -> Any:
-        lock = get_transaction_lock(self.parent.ctx, update_jump_url=True)
+        lock = get_transaction_lock(self.host.ctx, update_jump_url=True)
         async with lock:
-            record = self.parent.record
+            record = self.host.record
             req = self.biome.unlock_requirements
 
             if not req.price.check(record):
@@ -443,45 +443,45 @@ class UnlockBiomeButton(ui.Button['BiomesView']):
                     ephemeral=True,
                 )
 
-            confirmed = await self.parent.ctx.confirm(
+            confirmed = await self.host.ctx.confirm(
                 f'Are you sure you want to unlock **{self.biome.name}** for {req.price.principal_chunk}?',
                 interaction=interaction,
                 replace_interaction='next_interaction',
                 ephemeral=True,
                 edit=False,
             )
-            interaction: TypedInteraction = getattr(self.parent.ctx, 'next_interaction')
+            interaction: TypedInteraction = getattr(self.host.ctx, 'next_interaction')
             if not confirmed:
                 return await interaction.response.edit_message(content='Cancelled.', view=None)
 
             async with record.db.transaction(record) as conn:
                 await req.price.charge(record, connection=conn)
-                await self.parent.digging.add_biome(self.biome, connection=conn)
+                await self.host.digging.add_biome(self.biome, connection=conn)
 
-            kwargs = self.parent.update()
+            kwargs = self.host.update()
             await interaction.response.edit_message(
                 content=f'Unlocked the **{self.biome.name}** biome for {req.price.principal_chunk}.',
                 view=ui.View(timeout=60).add_item(StaticCommandButton(
-                    command=self.parent.ctx.bot.get_command('dig start'),
+                    command=self.host.ctx.bot.get_command('dig start'),
                     command_args=(self.biome,),
                     label='Start Digging',
                     style=discord.ButtonStyle.primary,
-                )).add_item(MakeDefaultBiomeButton(self.parent.record, self.biome))
+                )).add_item(MakeDefaultBiomeButton(self.host.record, self.biome))
             )
-            await self.parent.ctx.maybe_edit(**kwargs)
+            await self.host.ctx.maybe_edit(**kwargs)
 
 
 class BiomesListActionRow(ui.ActionRow['BiomesView']):
     def __init__(self, parent: BiomesContainer, biome: Biome) -> None:
         super().__init__()
-        self.parent: BiomesContainer = parent
+        self.host: BiomesContainer = parent
         self.biome: Biome = biome
         self._idx = BIOME_ORDER.index(biome) if biome in BIOME_ORDER else None
         self.update()
 
     @property
     def biome_record(self) -> DiggingBiome | None:
-        return self.parent.digging.biomes.get(self.biome)
+        return self.host.digging.biomes.get(self.biome)
 
     def update(self) -> None:
         self.clear_items()
@@ -489,7 +489,7 @@ class BiomesListActionRow(ui.ActionRow['BiomesView']):
 
         if self.biome_record:
             self.add_item(StaticCommandButton(
-                command=self.parent.ctx.bot.get_command('dig start'),
+                command=self.host.ctx.bot.get_command('dig start'),
                 command_args=(self.biome,),
                 label=(
                     'View Current Session' if self.biome_record.state
@@ -501,28 +501,28 @@ class BiomesListActionRow(ui.ActionRow['BiomesView']):
             return
 
         req = self.biome.unlock_requirements
-        if self.parent.record.prestige >= req.prestige and self.parent.record.level >= req.level:
-            self.add_item(UnlockBiomeButton(self.parent, self.biome))
+        if self.host.record.prestige >= req.prestige and self.host.record.level >= req.level:
+            self.add_item(UnlockBiomeButton(self.host, self.biome))
 
     @ui.button(label='Info')
     async def info_button(self, interaction: TypedInteraction, _btn) -> Any:
-        self.parent.biome_idx = self._idx
-        await interaction.response.edit_message(**self.parent.update())
+        self.host.biome_idx = self._idx
+        await interaction.response.edit_message(**self.host.update())
 
 
 class UpdateBiomesViewButton(ui.Button['BiomesView']):
     def __init__(self, parent: BiomesContainer) -> None:
         super().__init__(emoji=Emojis.refresh, style=discord.ButtonStyle.secondary)
-        self.parent: BiomesContainer = parent
+        self.host: BiomesContainer = parent
 
     async def callback(self, interaction: TypedInteraction) -> Any:
-        await interaction.response.edit_message(**self.parent.update())
+        await interaction.response.edit_message(**self.host.update())
 
 
 class BiomeActionRow(ui.ActionRow['BiomesView']):
     def __init__(self, parent: BiomesContainer) -> None:
         super().__init__()
-        self.parent: BiomesContainer = parent
+        self.host: BiomesContainer = parent
         if parent.digging.default_biome is parent.current_biome:
             self.set_default_button.disabled = True
             self.set_default_button.label = 'Default Biome'
@@ -530,30 +530,30 @@ class BiomeActionRow(ui.ActionRow['BiomesView']):
 
     @ui.button(label='Set as Default Biome', style=discord.ButtonStyle.success)
     async def set_default_button(self, interaction: TypedInteraction, _button: ui.Button) -> Any:
-        await self.parent.record.update(dig_default_biome=self.parent.current_biome.key)
-        await interaction.response.edit_message(**self.parent.update())
+        await self.host.record.update(dig_default_biome=self.host.current_biome.key)
+        await interaction.response.edit_message(**self.host.update())
         await interaction.followup.send(
-            f'Set **{self.parent.current_biome.display}** as your default biome.',
+            f'Set **{self.host.current_biome.display}** as your default biome.',
             ephemeral=True,
         )
 
     @ui.button(emoji=Emojis.refresh, style=discord.ButtonStyle.secondary)
     async def refresh(self, interaction: TypedInteraction, _button: ui.Button) -> Any:
-        await interaction.response.edit_message(**self.parent.update())
+        await interaction.response.edit_message(**self.host.update())
 
 
 class BiomeNavigationRow(ui.ActionRow['BiomesView']):
     def __init__(self, parent: BiomesContainer) -> None:
         super().__init__()
-        self.parent: BiomesContainer = parent
+        self.host: BiomesContainer = parent
         self.update()
 
     def update(self) -> None:
         self.clear_items()
-        if self.parent.current_biome is None:
+        if self.host.current_biome is None:
             raise NotImplementedError
 
-        idx = self.parent.biome_idx
+        idx = self.host.biome_idx
         if idx > 0:
             prev = BIOME_ORDER[idx - 1]
             self.previous_button.emoji = prev.emoji
@@ -568,12 +568,12 @@ class BiomeNavigationRow(ui.ActionRow['BiomesView']):
 
     @ui.button(emoji=Emojis.menu, style=discord.ButtonStyle.secondary)
     async def list_biomes(self, interaction: TypedInteraction, _btn) -> Any:
-        self.parent.biome_idx = None
-        await interaction.response.edit_message(**self.parent.update())
+        self.host.biome_idx = None
+        await interaction.response.edit_message(**self.host.update())
 
     @ui.button(label='Previous Biome', style=discord.ButtonStyle.secondary)
     async def previous_button(self, interaction: TypedInteraction, _btn) -> Any:
-        container = self.parent
+        container = self.host
         if container.biome_idx - 1 < 0:
             container.biome_idx = len(BIOME_ORDER)
 
@@ -582,7 +582,7 @@ class BiomeNavigationRow(ui.ActionRow['BiomesView']):
 
     @ui.button(label='Next Biome', style=discord.ButtonStyle.secondary)
     async def next_button(self, interaction: TypedInteraction, _btn) -> Any:
-        container = self.parent
+        container = self.host
         if container.biome_idx is None:
             container.biome_idx = BIOME_ORDER.index(container.digging.default_biome)
 
@@ -825,18 +825,18 @@ class RailgunContributionRow(ui.ActionRow['RailgunView']):
     def __init__(self, stat: Literal[1, 2], parent: RailgunContainer) -> None:
         super().__init__()
         self.stat: Literal[1, 2] = stat
-        self.parent: RailgunContainer = parent
+        self.host: RailgunContainer = parent
 
     @property
     def level_data(self) -> tuple[int, int, int]:
         return (
-            self.parent.digging.railgun_power_level_data
+            self.host.digging.railgun_power_level_data
             if self.stat == self.POWER
-            else self.parent.digging.railgun_cooldown_level_data
+            else self.host.digging.railgun_cooldown_level_data
         )
 
     def compute(self, level: int) -> Any:
-        digging = self.parent.digging
+        digging = self.host.digging
         return (
             digging.compute_railgun_power(level)
             if self.stat == self.POWER
@@ -848,7 +848,7 @@ class RailgunContributionRow(ui.ActionRow['RailgunView']):
         _, orbs_contributed, orbs_required = self.level_data
         remaining = orbs_required - orbs_contributed
 
-        record = self.parent.ctx.author_record
+        record = self.host.ctx.author_record
         if record.orbs <= 0:
             self.add_item(ui.Button(label='No orbs available', style=discord.ButtonStyle.secondary, disabled=True))
             return
@@ -859,7 +859,7 @@ class RailgunContributionRow(ui.ActionRow['RailgunView']):
         self.add_item(self.level_up)
 
     async def base_contribute(self, interaction: TypedInteraction, orbs: int) -> Any:
-        record = self.parent.record
+        record = self.host.record
 
         if orbs > record.orbs:
             return await interaction.response.send_message(
@@ -867,7 +867,7 @@ class RailgunContributionRow(ui.ActionRow['RailgunView']):
                 ephemeral=True,
             )
 
-        if not await check_transaction_lock(self.parent.ctx):
+        if not await check_transaction_lock(self.host.ctx):
             return
 
         stat = 'railgun power' if self.stat == self.POWER else 'railgun cooldown'
@@ -888,7 +888,7 @@ class RailgunContributionRow(ui.ActionRow['RailgunView']):
                 extra = f'\u23eb **Level up!** \u23f1\ufe0f {humanize_duration(previous_stat, short=True)} ' \
                         f'{Emojis.arrow} {humanize_duration(new_stat, short=True)} railgun cooldown'
 
-        self.parent.update()
+        self.host.update()
         await interaction.response.edit_message(view=self.view)
         await interaction.followup.send(
             f'Contributed {Emojis.orb} **{orbs:,}** towards **{stat}**.\n'
@@ -992,43 +992,43 @@ class RailgunView(UserLayoutView):
 class PurchaseDrillButton(ui.Button['DrillsContainer']):
     def __init__(self, parent: DrillsContainer) -> None:
         super().__init__(style=discord.ButtonStyle.success)
-        self.parent: DrillsContainer = parent
+        self.host: DrillsContainer = parent
 
     @property
     def price(self) -> Price:
-        return self.parent.drills.drill_price
+        return self.host.drills.drill_price
 
     async def callback(self, interaction: TypedInteraction) -> Any:
-        record = self.parent.record
+        record = self.host.record
         if not self.price.check(record):
             return await interaction.response.send_message(
                 f'You need {self.price.principal_chunk} to buy a drill, but you don\'t have that many.',
                 ephemeral=True,
             )
 
-        if not await check_transaction_lock(self.parent.ctx):
+        if not await check_transaction_lock(self.host.ctx):
             return
 
-        async with get_transaction_lock(self.parent.ctx, update_jump_url=True):
+        async with get_transaction_lock(self.host.ctx, update_jump_url=True):
             original_id = interaction.message.id
-            confirmed = await self.parent.ctx.confirm(
+            confirmed = await self.host.ctx.confirm(
                 f'{DrillSkins.standard.emoji} Are you sure you want to buy a **drill** for {self.price.principal_chunk}?',
                 interaction=interaction,
                 replace_interaction='next_interaction',
                 ephemeral=True,
                 edit=False,
             )
-            next_interaction = getattr(self.parent.ctx, 'next_interaction', interaction)
+            next_interaction = getattr(self.host.ctx, 'next_interaction', interaction)
             if not confirmed:
                 return await next_interaction.response.edit_message(content='Cancelled.', view=None)
 
             price = self.price
             async with record.db.transaction(record) as conn:
                 await price.charge(record, connection=conn)
-                await self.parent.drills.add_drill(connection=conn)
+                await self.host.drills.add_drill(connection=conn)
 
-        await self.parent.update()
-        dig_start_mention = '`.dig start`'  # self.parent.ctx.bot.tree.get_app_command('dig start').mention
+        await self.host.update()
+        dig_start_mention = '`.dig start`'  # self.host.ctx.bot.tree.get_app_command('dig start').mention
         await next_interaction.response.edit_message(
             content=(
                 f'{DrillSkins.standard.emoji} Purchased a **drill** for {price.principal_chunk}.\n'
@@ -1036,13 +1036,13 @@ class PurchaseDrillButton(ui.Button['DrillsContainer']):
             ),
             view=None,
         )
-        await interaction.followup.edit_message(original_id, view=self.parent.view)
+        await interaction.followup.edit_message(original_id, view=self.host.view)
 
 
 class DrillActionRow(ui.ActionRow['DrillsView']):
     def __init__(self, parent: DrillsContainer, drill: DiggingDrillRecord) -> None:
         super().__init__()
-        self.parent: DrillsContainer = parent
+        self.host: DrillsContainer = parent
         self.drill: DiggingDrillRecord = drill
 
         if drill.state is DiggingDrillState.recharging:
@@ -1054,7 +1054,7 @@ class DrillActionRow(ui.ActionRow['DrillsView']):
 
     @property
     def drills(self) -> DiggingDrillsManager:
-        return self.parent.drills
+        return self.host.drills
 
     @ui.button(label='Charge', style=discord.ButtonStyle.primary, emoji=Emojis.bolt)
     async def charge_drill(self, interaction: TypedInteraction, _button: ui.Button) -> Any:
@@ -1063,27 +1063,27 @@ class DrillActionRow(ui.ActionRow['DrillsView']):
             if self.drill.state is not DiggingDrillState.recharging
             else DiggingDrillState.idle
         )
-        await self.parent.update()
+        await self.host.update()
         await interaction.response.edit_message(view=self.view)
 
     @ui.button(label='Upgrade', style=discord.ButtonStyle.secondary, emoji='\u23eb')
     async def upgrade_drill(self, interaction: TypedInteraction, _button: ui.Button) -> Any:
-        self.parent.upgrading = self.drill
-        self.parent.previewed_skin = self.drill.skin
-        await self.parent.update()
+        self.host.upgrading = self.drill
+        self.host.previewed_skin = self.drill.skin
+        await self.host.update()
         await interaction.response.edit_message(view=self.view)
 
 
 class DrillsPageRow(ui.ActionRow['DrillsView']):
     def __init__(self, parent: DrillsContainer) -> None:
         super().__init__()
-        self.parent: DrillsContainer = parent
+        self.host: DrillsContainer = parent
         self.previous_page.disabled = parent.page <= 0
         self.next_page.disabled = parent.page >= parent.max_page
 
     async def _turn(self, interaction: TypedInteraction, offset: int) -> None:
-        self.parent.page += offset
-        await self.parent.update()
+        self.host.page += offset
+        await self.host.update()
         await interaction.response.edit_message(view=self.view)
 
     @ui.button(label='Previous', style=discord.ButtonStyle.secondary)
@@ -1102,7 +1102,7 @@ class DrillStatUpgradeButton(ui.Button['DrillsView']):
         self, parent: DrillsContainer, *, price: Callable[[], Price | None], upgrade: Callable[..., Awaitable[None]],
     ) -> None:
         super().__init__(style=discord.ButtonStyle.success)
-        self.parent: DrillsContainer = parent
+        self.host: DrillsContainer = parent
         self._price = price
         self._upgrade = upgrade
 
@@ -1116,19 +1116,19 @@ class DrillStatUpgradeButton(ui.Button['DrillsView']):
             self.disabled = True
 
     async def callback(self, interaction: TypedInteraction) -> Any:
-        await check_transaction_lock(self.parent.ctx)
-        async with get_transaction_lock(self.parent.ctx, update_jump_url=True):
+        await check_transaction_lock(self.host.ctx)
+        async with get_transaction_lock(self.host.ctx, update_jump_url=True):
             price = self._price()
-            if price is None or not price.check(self.parent.record):
-                await self.parent.update()
-                return await interaction.response.edit_message(view=self.parent.view)
+            if price is None or not price.check(self.host.record):
+                await self.host.update()
+                return await interaction.response.edit_message(view=self.host.view)
 
-            async with self.parent.ctx.db.transaction(self.parent.record) as conn:
-                await price.charge(self.parent.record, connection=conn)
+            async with self.host.ctx.db.transaction(self.host.record) as conn:
+                await price.charge(self.host.record, connection=conn)
                 await self._upgrade(connection=conn)
 
-        await self.parent.update()
-        await interaction.response.edit_message(view=self.parent.view)
+        await self.host.update()
+        await interaction.response.edit_message(view=self.host.view)
 
 
 class DrillSkinSelect(ui.Select['DrillsView']):
@@ -1149,12 +1149,12 @@ class DrillSkinSelect(ui.Select['DrillsView']):
             )
             for skin in DRILL_SKIN_ORDER
         ])
-        self.parent: DrillsContainer = parent
+        self.host: DrillsContainer = parent
 
     async def callback(self, interaction: TypedInteraction) -> Any:
-        self.parent.previewed_skin = get_by_key(DrillSkins, self.values[0])
-        await self.parent.update()
-        await interaction.response.edit_message(view=self.parent.view)
+        self.host.previewed_skin = get_by_key(DrillSkins, self.values[0])
+        await self.host.update()
+        await interaction.response.edit_message(view=self.host.view)
 
 
 class DrillSkinButton(ui.Button['DrillsView']):
@@ -1162,7 +1162,7 @@ class DrillSkinButton(ui.Button['DrillsView']):
 
     def __init__(self, parent: DrillsContainer) -> None:
         super().__init__(style=discord.ButtonStyle.success)
-        self.parent: DrillsContainer = parent
+        self.host: DrillsContainer = parent
         self.drill: DiggingDrillRecord = parent.upgrading
         self.skin: DrillSkin = parent.previewed_skin
 
@@ -1185,10 +1185,10 @@ class DrillSkinButton(ui.Button['DrillsView']):
     async def callback(self, interaction: TypedInteraction) -> Any:
         if self.drill.has_skin(self.skin):
             await self.drill.equip_skin(self.skin)
-            await self.parent.update()
-            return await interaction.response.edit_message(view=self.parent.view)
+            await self.host.update()
+            return await interaction.response.edit_message(view=self.host.view)
 
-        ctx, record, price = self.parent.ctx, self.parent.record, self.skin.price
+        ctx, record, price = self.host.ctx, self.host.record, self.skin.price
         await check_transaction_lock(ctx)
         async with get_transaction_lock(ctx, update_jump_url=True):
             original_id = interaction.message.id
@@ -1214,22 +1214,22 @@ class DrillSkinButton(ui.Button['DrillsView']):
                 await price.charge(record, connection=conn)
                 await self.drill.equip_skin(self.skin, connection=conn)
 
-        await self.parent.update()
+        await self.host.update()
         await next_interaction.response.edit_message(
             content=f'Bought and equipped {self.skin.emoji} **{self.skin.name}** for {price.principal_chunk}.', view=None,
         )
-        await interaction.followup.edit_message(original_id, view=self.parent.view)
+        await interaction.followup.edit_message(original_id, view=self.host.view)
 
 
 class DrillUpgradeBackRow(ui.ActionRow['DrillsView']):
     def __init__(self, parent: DrillsContainer) -> None:
         super().__init__()
-        self.parent: DrillsContainer = parent
+        self.host: DrillsContainer = parent
 
     @ui.button(label='Back to Drills', style=discord.ButtonStyle.secondary)
     async def back(self, interaction: TypedInteraction, _button: ui.Button) -> Any:
-        self.parent.upgrading = None
-        await self.parent.update()
+        self.host.upgrading = None
+        await self.host.update()
         await interaction.response.edit_message(view=self.view)
 
 

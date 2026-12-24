@@ -1,5 +1,4 @@
-# git+https://github.com/Rapptz/discord.py
-discord.py @ git+https://github.com/DA-344/d.py@42bd21a7008ebce2de644b8941ece0c4468eeb2a
+discord.py==2.7.1
 jishaku @ git+https://github.com/Gorialis/jishaku@700fa24d8b67196bca316661c05b1be5100b1927
 asyncpg
 tabulate

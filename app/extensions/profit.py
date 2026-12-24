@@ -136,16 +136,17 @@ class SearchButton(discord.ui.Button['SearchView']):
         super().__init__(label=name, style=discord.ButtonStyle.primary)
 
     async def callback(self, interaction: TypedInteraction) -> None:
-        for button in self.view.children:
+        view = self.view  # Removing this item from the view would unset it
+        for button in view.children:
             if not isinstance(button, discord.ui.Button):
                 continue
 
             button.style = discord.ButtonStyle.primary if button.label == self.label else discord.ButtonStyle.secondary
             button.disabled = True
 
-        self.view.choice = self.label, self.view.mapping[self.label]
-        await interaction.response.edit_message(view=self.view)
-        self.view.stop()
+        view.choice = self.label, view.mapping[self.label]
+        await interaction.response.edit_message(view=view)
+        view.stop()
 
 
 T = TypeVar('T', SearchArea, CrimeData)
@@ -1859,40 +1860,41 @@ class FishingButton(discord.ui.Button['FishingView']):
         self.fish: Item = fish
 
     async def callback(self, interaction: TypedInteraction) -> None:
-        if self.view.is_finished():  # Prizes were already given
+        view = self.view  # Removing this item from the view would unset it
+        if view.is_finished():  # Prizes were already given
             return
 
-        if self.fish is not self.view.current:
-            self.view.stop()
-            for button in self.view.children:
+        if self.fish is not view.current:
+            view.stop()
+            for button in view.children:
                 assert isinstance(button, discord.ui.Button)
                 button.disabled = True
                 button.style = (
                     discord.ButtonStyle.success
-                    if isinstance(button, FishingButton) and button.fish is self.view.current
+                    if isinstance(button, FishingButton) and button.fish is view.current
                     else discord.ButtonStyle.secondary
                 )
             self.style = discord.ButtonStyle.danger
 
-            shortcuts = await self.view._shortcuts()
+            shortcuts = await view._shortcuts()
             for child in shortcuts.children:
                 child.row = 1
-                self.view.add_item(child)
+                view.add_item(child)
 
-            self.view.embed_color = Colors.secondary
+            view.embed_color = Colors.secondary
             embed = discord.Embed(color=Colors.secondary, timestamp=interaction.created_at)
-            extra = await self.view.damage_tool(1) if self.view.tool is not None else ''
+            extra = await view.damage_tool(1) if view.tool is not None else ''
             embed.add_field(
-                name=f'Wrong, that was {self.view.current.get_sentence_chunk()}!',
+                name=f'Wrong, that was {view.current.get_sentence_chunk()}!',
                 value=(
-                    f'The {self.view.current.name} got away and your fishing session ended.\n'
-                    f'You can fish again later by using {self.view.fish_mention}.\n\n{extra}'
+                    f'The {view.current.name} got away and your fishing session ended.\n'
+                    f'You can fish again later by using {view.fish_mention}.\n\n{extra}'
                 ),
             )
-            await self.view.give_prizes()
-            return await interaction.response.edit_message(embeds=[self.view.make_embed(), embed], view=self.view)
+            await view.give_prizes()
+            return await interaction.response.edit_message(embeds=[view.make_embed(), embed], view=view)
 
-        await self.view.advance(interaction)
+        await view.advance(interaction)
 
 
 class FishingView(UserView):
@@ -2345,18 +2347,18 @@ class DivingView(UserView):
 class QuestsNavRow(discord.ui.ActionRow['QuestsView']):
     def __init__(self, parent: QuestsContainer) -> None:
         super().__init__()
-        self.parent: QuestsContainer = parent
+        self.host: QuestsContainer = parent
 
     def update(self) -> None:
-        if self.parent.showing_daily_quests:
+        if self.host.showing_daily_quests:
             self.toggle_daily_quests.label = 'See Recurring Quests'
         else:
             self.toggle_daily_quests.label = 'See Daily Quests'
 
     @discord.ui.button(label='See Daily Quests', style=discord.ButtonStyle.primary)
     async def toggle_daily_quests(self, interaction: TypedInteraction, _button: discord.ui.Button) -> Any:
-        self.parent.showing_daily_quests = not self.parent.showing_daily_quests
-        await self.parent.update()
+        self.host.showing_daily_quests = not self.host.showing_daily_quests
+        await self.host.update()
 
         await interaction.response.edit_message(view=self.view)
 

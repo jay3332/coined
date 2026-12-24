@@ -265,10 +265,11 @@ class RaiseButton(discord.ui.Button['PokerEphemeralView']):
         super().__init__(style=discord.ButtonStyle.primary, label=label, row=0)
 
     async def callback(self, interaction: TypedInteraction) -> Any:
-        if not await self.view.game.is_current_turn(interaction, self.view.state):
+        view = self.view  # Removing this item from the view would unset it
+        if not await view.game.is_current_turn(interaction, view.state):
             return
 
-        await self.view.raise_to(interaction, self.bet)
+        await view.raise_to(interaction, self.bet)
 
 
 class PokerEphemeralView(discord.ui.View):

@@ -67,14 +67,14 @@ class CooldownReminderMetadata(NamedTuple):
 
 class ToggleSettingButton(ui.Button['SettingsView']):
     def __init__(self, setting: Setting, parent: SettingsContainer) -> None:
-        self.parent = parent
+        self.host = parent
         self.setting = setting
         self.value = parent.record.data.get(setting.key, False)
         super().__init__(label='Disable' if self.value else 'Enable')
 
     async def callback(self, interaction: TypedInteraction) -> None:
-        await self.parent.record.update(**{self.setting.key: not self.value})
-        await self.parent.set_entries(interaction, self.parent.get_page_entries())
+        await self.host.record.update(**{self.setting.key: not self.value})
+        await self.host.set_entries(interaction, self.host.get_page_entries())
 
         emoji = Emojis.disabled if self.value else Emojis.enabled
         await interaction.followup.send(

@@ -417,11 +417,8 @@ class TargetActionRow(ui.ActionRow['DiggingSession']):
                     state.move()
             else:
                 state.collect_target()
-            self.view.state.cleanup_explored()
-            self.view.container.update()
-        else:
-            self.view.container.update_header()
-            self.view.container.update_target_info()
+            state.cleanup_explored()
+        self.view.container.update()
 
         if quest := state.quests.get_active_quest(QuestTemplates.dig_hp):
             await quest.add_progress(int(hp_dealt))
@@ -432,18 +429,18 @@ class TargetActionRow(ui.ActionRow['DiggingSession']):
 
 class HeaderRow(ui.ActionRow['DiggingSession']):
     def __init__(self, *, parent: DiggingContainer) -> None:
-        self.parent: DiggingContainer = parent
+        self.host: DiggingContainer = parent
         super().__init__()
 
     def update(self) -> None:
-        item_count = sum(self.parent.state.collected.items.values())
+        item_count = sum(self.host.state.collected.items.values())
         s = '' if item_count == 1 else 's'
 
-        self.show_collected_coins.label = format(self.parent.state.collected.coins, ',')
-        self.show_collected_orbs.label = format(self.parent.state.collected.orbs, ',')
-        self.show_collected_items.emoji = self.parent.state.backpack.emoji
+        self.show_collected_coins.label = format(self.host.state.collected.coins, ',')
+        self.show_collected_orbs.label = format(self.host.state.collected.orbs, ',')
+        self.show_collected_items.emoji = self.host.state.backpack.emoji
         self.show_collected_items.label = f'{item_count} item{s}'
-        self.show_collected_items.disabled = not self.parent.state.collected.items
+        self.show_collected_items.disabled = not self.host.state.collected.items
 
         if self.view and self.view.is_finished():
             self.show_collected_coins.disabled = True
@@ -452,9 +449,9 @@ class HeaderRow(ui.ActionRow['DiggingSession']):
 
     @ui.button(style=ButtonStyle.secondary, emoji=Emojis.coin)
     async def show_collected_coins(self, itx: TypedInteraction, _) -> None:
-        base = self.parent.state.collected.coins
-        multiplier = self.parent.state.record.coin_multiplier_in_ctx(self.view.ctx)
-        multipliers_mention = self.parent.ctx.bot.tree.get_app_command('multiplier').mention
+        base = self.host.state.collected.coins
+        multiplier = self.host.state.record.coin_multiplier_in_ctx(self.view.ctx)
+        multipliers_mention = self.host.ctx.bot.tree.get_app_command('multiplier').mention
         extra = '' if multiplier <= 1 else (
             f'\n{Emojis.Expansion.standalone} You will receive {Emojis.coin} **{round(base * multiplier):,}** because '
             f'you have a **+{multiplier - 1:.1%} coin multiplier** ({multipliers_mention})'
@@ -467,30 +464,30 @@ class HeaderRow(ui.ActionRow['DiggingSession']):
     @ui.button(style=ButtonStyle.secondary, emoji=Emojis.orb)
     async def show_collected_orbs(self, itx: TypedInteraction, _) -> None:
         await itx.response.send_message(
-            content=f'You have collected {Emojis.orb} **{self.parent.state.collected.orbs:,}**',
+            content=f'You have collected {Emojis.orb} **{self.host.state.collected.orbs:,}**',
             ephemeral=True,
         )
 
     @ui.button(style=ButtonStyle.secondary)
     async def show_collected_items(self, itx: TypedInteraction, _) -> None:
-        display = self.parent.state.collected_display
+        display = self.host.state.collected_display
         display = f'### You have collected:\n{display}' if display else 'No items collected yet.'
         await itx.response.send_message(
-            content=display + f'\n-# Using **{self.parent.state.backpack.display}**',
+            content=display + f'\n-# Using **{self.host.state.backpack.display}**',
             ephemeral=True,
         )
 
 
 class DiggingContainer(ui.Container['DiggingSession']):
     def __init__(self, session: DiggingSession) -> None:
-        self.parent: DiggingSession = session
+        self.host: DiggingSession = session
         self._header: ui.Section = ui.Section(accessory=ui.Thumbnail(
             media=self.ctx.author.display_avatar.with_size(64).url
         ))
         self._header_items_display = ui.TextDisplay('')
         self._header_row = HeaderRow(parent=self)
         self._navigation_row: NavigationRow = NavigationRow()
-        self._target_info: ui.Section | None = ui.Section(accessory=MISSING)
+        self._target_info: list[ui.Item] = []
         self._target_row: TargetActionRow = TargetActionRow()
         self._action_row = DiggingActionRow()
 
@@ -499,11 +496,11 @@ class DiggingContainer(ui.Container['DiggingSession']):
 
     @property
     def state(self) -> DiggingState:
-        return self.parent.state
+        return self.host.state
 
     @property
     def ctx(self) -> Context:
-        return self.parent.ctx
+        return self.host.ctx
 
     def update_header(self) -> None:
         state = self.state
@@ -563,12 +560,10 @@ class DiggingContainer(ui.Container['DiggingSession']):
     def update_target_info(self) -> None:
         cell = self.state.target_cell
         if cell.is_empty:
-            self._target_info: ui.Section | None = None
+            self._target_info = []
             return
 
-        if not self._target_info:
-            self._target_info = ui.Section(accessory=MISSING)
-        self._target_info.clear_items()
+        lines = []
 
         formatted_hp = f'{cell.hp:.1f}'.removesuffix('.0')
         if compact_view := self.ctx.author_record.compact_digging:
@@ -579,21 +574,22 @@ class DiggingContainer(ui.Container['DiggingSession']):
                 pbar = progress_bar(cell.hp / cell.max_hp, length=6)
                 content += f' \u2002 {Emojis.hp} {formatted_hp}/{cell.max_hp:,g} {pbar}'
             if content:
-                self._target_info.add_item(content)
+                lines.append(content)
         else:
             if isinstance(cell, ItemCell):
-                self._target_info.add_item('## ' + f'{cell.item.name} {cell.item.rarity.emoji}')
+                lines.append('## ' + f'{cell.item.name} {cell.item.rarity.emoji}')
             if cell.hp > 0:
                 s = 's' if cell.item.volume > 1 else ''
-                self._target_info.add_item(
+                lines.append(
                     f'{Emojis.hp} {progress_bar(cell.hp / cell.max_hp)} {formatted_hp}/{cell.max_hp:,g}\n'
                     f'-# Occupies {cell.item.volume:,} storage unit{s}'
                 )
 
-        self._target_info.accessory = (
-            ui.Thumbnail(media=image_url_from_emoji(cell.item.emoji))
-            if isinstance(cell, ItemCell) and not compact_view else None
-        )
+        if isinstance(cell, ItemCell) and not compact_view:
+            thumbnail = ui.Thumbnail(media=image_url_from_emoji(cell.item.emoji))
+            self._target_info = [ui.Section(*lines, accessory=thumbnail)]
+        else:
+            self._target_info = [ui.TextDisplay(line) for line in lines]
 
         btn = self._target_row.dig
         if isinstance(cell, ItemCell) and cell.item.type is ItemType.ore:
@@ -650,14 +646,11 @@ class DiggingContainer(ui.Container['DiggingSession']):
             self.add_item(self._navigation_row).add_item(ui.Separator())
             self.update_target_info()
 
-            if self._target_info is None:
+            if self.state.target_cell.is_empty:
                 self.add_item(ui.TextDisplay('No target selected! (Focus on an occupied cell)'))
             else:
-                if self._target_info.accessory is not None:
-                    self.add_item(self._target_info)
-                else:
-                    for item in self._target_info.children:
-                        self.add_item(item)
+                for item in self._target_info:
+                    self.add_item(item)
                 self.add_item(self._target_row)
                 self._action_row.update()
                 self.add_item(ui.Separator())
@@ -673,11 +666,11 @@ class DiggingContainer(ui.Container['DiggingSession']):
 class PlaceDrillSelect(ui.Select['ActiveDrillsView']):
     def __init__(self, parent: DiggingContainer) -> None:
         super().__init__()
-        self.parent: DiggingContainer = parent
+        self.host: DiggingContainer = parent
 
     @property
     def state(self) -> DiggingState:
-        return self.parent.state
+        return self.host.state
 
     def update(self) -> None:
         self.available = [
@@ -710,6 +703,7 @@ class PlaceDrillSelect(ui.Select['ActiveDrillsView']):
         self.options = options
 
     async def callback(self, itx: TypedInteraction) -> None:
+        view = self.view  # Removing this item from the view would unset it
         drill_id = int(self.values[0])
         if drill_id < 0:
             return await itx.response.defer()
@@ -722,13 +716,13 @@ class PlaceDrillSelect(ui.Select['ActiveDrillsView']):
             return await itx.response.send_message('You already have a drill placed here.', ephemeral=True)
 
         await self.state.place_drill(drill)
-        self.parent.update()
-        self.view.update()
-        await itx.response.edit_message(view=self.view)
-        await self.view.interaction.followup.edit_message(
-            self.view.interaction.message.id,
-            view=self.parent.view,
-            attachments=[await self.parent.view.generate_image()],
+        self.host.update()
+        view.update()
+        await itx.response.edit_message(view=view)
+        await view.interaction.followup.edit_message(
+            view.interaction.message.id,
+            view=self.host.view,
+            attachments=[await self.host.view.generate_image()],
         )
 
 
@@ -859,52 +853,54 @@ class DiggingActionRow(ui.ActionRow['DiggingSession']):
 
 
 class DiggingExitRow(ui.ActionRow['DiggingSession']):
-    @property
-    def state(self) -> DiggingState:
-        return self.view.state
+    def __init__(self, state: DiggingState) -> None:
+        super().__init__()
+        self.state: DiggingState = state  # self.view is unset once the session ends
 
     async def base_exit(self, *, is_timeout: bool = False) -> dict:
-        await self.view.state.biome_record.save()
-        self.view.stop()
-        self.view.remove_item(self)
-        self.view.container.update()
-        self.view.container.accent_color = Colors.secondary
+        view = self.view  # Removing this item from the view would unset it
+        await view.state.biome_record.save()
+        view.stop()
+        view.remove_item(self)
+        view.container.update()
+        view.container.accent_color = Colors.secondary
 
         try:
-            dig_start_mention = self.view.ctx.bot.tree.get_app_command('dig start').mention
+            dig_start_mention = view.ctx.bot.tree.get_app_command('dig start').mention
         except AttributeError:
             dig_start_mention = '`/dig start`'
-        self.view.add_item(ui.Container(
+        view.add_item(ui.Container(
             ui.TextDisplay(
                 ('### Exited Digging Session' if not is_timeout else '### Session Timed Out')
                 + f'\n-# Resume your digging session by running {dig_start_mention}'
             ),
             accent_color=Colors.secondary,
         ))
-        return dict(view=self.view, attachments=[await self.view.generate_image()])
+        return dict(view=view, attachments=[await view.generate_image()])
 
     async def base_surface(self) -> dict | None:
         """Ends the session and gives everything collected to the user. Returns ``None`` if it has already ended."""
+        view = self.view  # Removing this item from the view would unset it
         if self.state.surfaced:
             return None
 
         self.state.surfaced = True
         try:
-            async with self.view.ctx.db.acquire() as conn:
+            async with view.ctx.db.acquire() as conn:
                 await self.state.recall_drills(conn)  # They can still collect items, so do this before giving rewards
             await self._give_collected()
         except BaseException:
             self.state.surfaced = False  # Nothing was given, so allow trying again
             raise
 
-        self.view.stop()
-        self.view.remove_item(self)
-        self.view.container.update()
+        view.stop()
+        view.remove_item(self)
+        view.container.update()
         if self.state.collected:
-            self.view.container.accent_colour = Colors.success
+            view.container.accent_colour = Colors.success
 
         self.state.position = (self.state.x, -1)
-        return dict(view=self.view, attachments=[await self.view.generate_image()])
+        return dict(view=view, attachments=[await view.generate_image()])
 
     async def _give_collected(self) -> None:
         depth = self.state.depth
@@ -953,7 +949,8 @@ class DiggingExitRow(ui.ActionRow['DiggingSession']):
 
     @ui.button(style=ButtonStyle.secondary, label='Exit')
     async def exit(self, itx: TypedInteraction, _btn: ui.Button) -> None:
-        if not await self.view.ctx.confirm(
+        view = self.view  # Removing this item from the view would unset it
+        if not await view.ctx.confirm(
             'Are you sure you want to exit your digging session? You can resume it later.',
             true='Yes, exit my digging session.',
             false='No, I want to keep digging.',
@@ -964,17 +961,18 @@ class DiggingExitRow(ui.ActionRow['DiggingSession']):
             return
 
         if self.state.surfaced:
-            return await self.view.send_ended(itx)
+            return await view.send_ended(itx)
 
         meth = itx.message.edit if itx.response.is_done() else itx.response.edit_message
         await meth(**await self.base_exit())
 
     @ui.button(label='Surface', style=ButtonStyle.secondary, emoji='\u23eb')
     async def surface(self, itx: TypedInteraction, _btn):
+        view = self.view  # Removing this item from the view would unset it
         if (
             self.state.stamina / self.state.max_stamina > 0.5
             and self.state.backpack_occupied / self.state.backpack.capacity < 0.5
-        ) and not await self.view.ctx.confirm(
+        ) and not await view.ctx.confirm(
             'Are you sure you want to surface now? You still have stamina left and space in your backpack.\n'
             '-# You can exit instead to continue later. Your stamina refills over time either way.',
             true='Yes, end my digging session and surface!',
@@ -986,7 +984,7 @@ class DiggingExitRow(ui.ActionRow['DiggingSession']):
             return
 
         if (kwargs := await self.base_surface()) is None:
-            return await self.view.send_ended(itx)
+            return await view.send_ended(itx)
 
         if itx.response.is_done():
             try:
@@ -1007,10 +1005,12 @@ class DiggingExitRow(ui.ActionRow['DiggingSession']):
         embed.set_footer(
             text=f'Session lasted for {humanize_duration(utcnow() - self.state.biome_record.last_session_start, depth=2)}'
         )
-        await self.view.edit_or_send(itx, embed=embed)
+        await view.edit_or_send(itx, embed=embed)
 
     def update(self) -> None:
         self.clear_items()
+        if self.view is None:  # Already removed
+            return
         if self.view.is_finished():
             self.view.remove_item(self)
             return
@@ -1035,7 +1035,7 @@ class DiggingSession(UserLayoutView):
         self.bank_space_earned: int = 0
 
         self.add_item(self.container)
-        self.add_item(row := DiggingExitRow())
+        self.add_item(row := DiggingExitRow(state))
         self.action_row = row
 
         self._message: Message | None = None
@@ -1084,7 +1084,7 @@ class DiggingSession(UserLayoutView):
         return True
 
     async def on_timeout(self) -> None:
-        if self.state.surfaced:
+        if self.state.surfaced or self.action_row.view is None:  # Already ended
             return
 
         # Backpack full? Surface automatically
