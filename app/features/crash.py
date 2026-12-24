@@ -271,7 +271,7 @@ class CrashView(UserView):
     def _player_line(self, player: CrashPlayer, *, finished: bool) -> str:
         if player.cashed_out_at is not None:
             return (
-                f'\u2705 {player.user.mention} cashed out at **{player.cashed_out_at:.2f}x** '
+                f'{Emojis.enabled} {player.user.mention} cashed out at **{player.cashed_out_at:.2f}x** '
                 f'({Emojis.coin} **{player.profit:+,}**)'
             )
         if finished:
