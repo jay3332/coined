@@ -398,6 +398,7 @@ class EventsCog(Cog, name='Events'):
         inventory = await record.inventory_manager.wait()
         item = Items.epic_crate if data.is_weekend else Items.voting_crate
 
+        await record.preload()
         async with self.bot.db.acquire() as conn:
             kwargs = (
                 # reset monthly votes if the last vote was in a different month
@@ -534,6 +535,7 @@ class EventsCog(Cog, name='Events'):
         alerts.clear()
 
         record = await ctx.fetch_author_record()
+        await record.preload()
         quests = await record.quest_manager.wait()
 
         async with ctx.db.acquire() as conn:
@@ -550,7 +552,8 @@ class EventsCog(Cog, name='Events'):
                     await quest.add_progress(1, connection=conn)
 
             if entry := quests.get_active_quest(QuestTemplates.specific_command):
-                if entry.quest.extra == ctx.command.qualified_name:
+                # Digging is done with `dig start`, regardless of whether only `dig` was used
+                if ctx.command.qualified_name in (entry.quest.extra, f'{entry.quest.extra} start'):
                     await entry.add_progress(1, connection=conn)
 
         # Events

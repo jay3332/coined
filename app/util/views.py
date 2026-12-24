@@ -156,7 +156,13 @@ async def invoke_command(
     *,
     args: Any,
     kwargs: Any,
+    nested: bool = False,
 ) -> None:
+    """Invokes a command with arguments which are already known.
+
+    If this is called by a command that only runs another one, then ``nested`` should be set. That command handles errors
+    and its own completion already, which would be counted twice otherwise.
+    """
     cog = command.cog
     original, command = command, command.copy()
     command.cog = cog
@@ -164,11 +170,13 @@ async def invoke_command(
     command._buckets = original._buckets
     command._max_concurrency = original._max_concurrency
     ctx = await interaction_context(command, source) if isinstance(source, discord.Interaction) else source
+    # Arguments are already known, so only the copy skips parsing them. Everyone else is still using the original.
+    ctx.command = command
     ctx.args = [ctx.cog, ctx, *args]
     ctx.kwargs = kwargs
 
-    with TemporaryAttribute(ctx.command, '_parse_arguments', _dummy_parse_arguments):
-        await ctx.bot.invoke(ctx)
+    with TemporaryAttribute(command, '_parse_arguments', _dummy_parse_arguments):
+        await (command.invoke(ctx) if nested else ctx.bot.invoke(ctx))
 
 
 class StaticCommandButton(discord.ui.Button):

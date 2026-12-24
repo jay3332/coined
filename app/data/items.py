@@ -401,6 +401,7 @@ class Items:
         ),
         price=8_000,
         buyable=True,
+        dispose=True,
     )
 
     ALCOHOL_USAGE_COOLDOWN = datetime.timedelta(hours=6)
@@ -433,27 +434,34 @@ class Items:
 
             if record.wallet < 500:
                 msg += ' Since you\'re poor, they kill you instead and take your wallet.'
-                async with ctx.db.acquire() as conn:
+                async with ctx.db.transaction(record) as conn:
+                    await item.consume(record, connection=conn)
                     await record.make_dead(
                         reason='The police shot you to death since you couldn\'t afford fines from robbery.',
                         connection=conn,
                     )
-                    await record.update(wallet=0)
+                    await record.update(wallet=0, connection=conn)
 
                 await ctx.maybe_edit(message, f'\U0001f480 {msg}')
                 return
 
-            await record.add(wallet=-fine)
+            async with ctx.db.transaction(record) as conn:
+                await item.consume(record, connection=conn)
+                await record.add(wallet=-fine, connection=conn)
             await ctx.maybe_edit(message, f'\U0001f6a8 {msg}')
             return
 
         # make dead
         if random.random() < 0.01:
-            await record.make_dead(reason='You died of alcohol poisoning.')
+            async with ctx.db.transaction(record) as conn:
+                await item.consume(record, connection=conn)
+                await record.make_dead(reason='You died of alcohol poisoning.', connection=conn)
             await ctx.maybe_edit(message, f'\U0001f480 {random.choice(self.ALCOHOL_DEATH_MESSAGES)}')
             return
 
-        await record.update(last_alcohol_usage=ctx.now)
+        async with ctx.db.transaction(record) as conn:
+            await item.consume(record, connection=conn)
+            await record.update(last_alcohol_usage=ctx.now, alcohol_removed_at=None, connection=conn)
         await ctx.maybe_edit(message, dedent(f'''
             You drink the {item.emoji} **Alcohol** and for the next two hours you are granted with:
             - a **+25%** coin multiplier,
@@ -473,7 +481,8 @@ class Items:
         if record.alcohol_expiry is None:
             await ctx.reply('You are not drunk (i.e. you don\'t have alcohol active).')
             return
-        await record.update(last_alcohol_usage=None)
+        # The cooldown must not be removed along with the effects
+        await record.update(alcohol_removed_at=ctx.now)
         await ctx.reply(f'{item.emoji} Removed the effects of alcohol; you are no longer drunk.')
 
     meth = Item(
@@ -1257,7 +1266,7 @@ class Items:
     @shovel.to_use
     @durable_shovel.to_use
     async def use_shovel(self, ctx: Context, _) -> None:
-        await ctx.invoke(ctx.bot.get_command('dig'))  # type: ignore
+        ctx.next_command = 'dig start'
 
     __shovels__: tuple[Item[ToolMetadata], ...] = (
         plasma_shovel,
@@ -1749,7 +1758,7 @@ class Items:
     @durable_pickaxe.to_use
     @diamond_pickaxe.to_use
     async def use_pickaxe(self, ctx: Context, _) -> None:
-        await ctx.invoke(ctx.bot.get_command('mine'))  # type: ignore
+        ctx.next_command = 'dig start'
 
     __pickaxes__: tuple[Item[ToolMetadata]] = (
         diamond_pickaxe,

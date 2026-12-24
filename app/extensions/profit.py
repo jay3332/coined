@@ -467,6 +467,7 @@ class Profit(Cog):
                 f'+{extra:.1%} Coin Multiplier ({multiplier_mention}): {Emojis.coin} **+{extra * base:,.0f}**',
             )
 
+        await record.preload()
         async with ctx.db.acquire() as conn:
             profit = await record.add_coins(base * multiplier, ctx=ctx, connection=conn)
             message = [f'{Emojis.coin} **{profit:,}**']
@@ -513,8 +514,8 @@ class Profit(Cog):
 
         There is a chance that you could fail and lose your investment.
 
-        Although this command carries gamble-like properties, it is not considered a gambling command, so alcohol is
-        not applied to this command.
+        Although this command carries gamble-like properties, it is not considered a gambling command. Alcohol and any
+        other multipliers are not applied to this command.
         """
         record = await ctx.db.get_user_record(ctx.author.id)
         await record.add_random_exp(4, 7, ctx=ctx)
@@ -526,40 +527,43 @@ class Profit(Cog):
             e.set_author(name=f"{ctx.author.name}'s Investment", icon_url=ctx.author.avatar)
             return e
 
-        multiplier = 0
-        earned = 0
+        # Multipliers don't apply to investments, or else anyone with enough of them would profit from this endlessly
+        growth = []
+        while len(growth) < 5 and random.random() > 0.15:
+            growth.append(random.uniform(.13, .19))
+        succeeded = len(growth) == 5
+        earned = round(amount * sum(growth))
+
         yield f'{Emojis.loading} Please wait...', REPLY
-        await record.add(wallet=-amount)
-        # The initial investment is only returned, not earned, so multipliers must not apply to it
-        coin_multiplier = record.coin_multiplier_in_ctx(ctx)
 
-        for _ in range(5):
-            if random.random() > 0.15:
-                multiplier += random.uniform(.13, .19)
-                earned = round(amount * multiplier * coin_multiplier)
+        # This is settled first, so that nobody loses anything if the bot stops or if an edit fails while investing
+        async with ctx.db.transaction(record) as conn:
+            await record.add(wallet=-amount, connection=conn)
+            if succeeded:
+                await record.add(wallet=amount, connection=conn)
+                await record.add_coins(earned, multiplier=1, connection=conn)
 
-                embed = make_embed()
-                embed.description = f'{Emojis.loading} Investing...'
+        for step in range(1, len(growth) + 1):
+            current = round(amount * sum(growth[:step]))
+            embed = make_embed()
+            embed.description = f'{Emojis.loading} Investing...'
 
-                embed.add_field(name="Earnings", value=dedent(f"""
-                    {earned / amount:,.1%} of initial value
-                    {Emojis.Expansion.standalone} {Emojis.coin} +{earned:,}
-                """), inline=False)
+            embed.add_field(name="Earnings", value=dedent(f"""
+                {current / amount:,.1%} of initial value
+                {Emojis.Expansion.standalone} {Emojis.coin} +{current:,}
+            """), inline=False)
 
-                embed.add_field(name="Total Return", value=f"{Emojis.coin} {amount + earned:,}")
+            embed.add_field(name="Total Return", value=f"{Emojis.coin} {amount + current:,}")
 
-                yield embed, EDIT
-
-            else:
-                embed = make_embed(Colors.error)
-                embed.description = "You failed to invest properly. Lol."
-
-                yield "", embed, EDIT
-                return
-
+            yield embed, EDIT
             await asyncio.sleep(2)
 
-        await record.add_coins(amount + earned, multiplier=1)
+        if not succeeded:
+            embed = make_embed(Colors.error)
+            embed.description = "You failed to invest properly. Lol."
+
+            yield "", embed, EDIT
+            return
 
         embed = make_embed(Colors.success)
         embed.description = 'Success! Your investment succeeded.'
@@ -791,6 +795,7 @@ class Profit(Cog):
             gain_multiplier += 0.02 + weasel.level * 0.005
 
         gain *= gain_multiplier
+        await record.preload()
         async with ctx.db.acquire() as conn:
             profit = await record.add_coins(gain, ctx=ctx, connection=conn)
             message = f'{Emojis.coin} **{profit:,}**'
@@ -977,6 +982,7 @@ class Profit(Cog):
 
         gain *= gain_multiplier
 
+        await record.preload()
         async with ctx.db.acquire() as conn:
             profit = await record.add_coins(gain, ctx=ctx, connection=conn)
             message = [f'{Emojis.coin} **{profit:,}**']
@@ -1162,19 +1168,22 @@ class Profit(Cog):
         record = await ctx.db.get_user_record(ctx.author.id)
         cont = await self._get_command_shortcuts(ctx, record)
 
+        correct = view.choice == question.correct_answer
+        await record.preload()
         async with ctx.db.acquire() as conn:
             await record.add_random_bank_space(10, 15, chance=0.5, connection=conn)
             await record.add_random_exp(10, 15, chance=0.65, ctx=ctx, connection=conn)
 
-            if view.choice == question.correct_answer:
+            if correct:
                 profit = await record.add_coins(prize, ctx=ctx, connection=conn)
                 await record.add(iq=1, connection=conn)
 
-                yield (
-                    f'Correct! You earned {Emojis.coin} **{profit:,}**.\n'
-                    f'-# \U0001f9e0 **+1 IQ** \u2014 You now have **{record.iq:,}** IQ.'
-                ), cont, REPLY
-                return
+        if correct:
+            yield (
+                f'Correct! You earned {Emojis.coin} **{profit:,}**.\n'
+                f'-# \U0001f9e0 **+1 IQ** \u2014 You now have **{record.iq:,}** IQ.'
+            ), cont, REPLY
+            return
 
         yield f'Wrong, the correct answer was **{question.correct_answer}**', cont, REPLY
 
@@ -1221,6 +1230,7 @@ class Profit(Cog):
 
         item = weighted_choice(self.HOURLY_CRATE_WEIGHTS)
 
+        await record.preload()
         async with ctx.db.acquire() as conn:
             await inventory.add_item(item, 1, connection=conn)
             await record.add_random_exp(15, 25, ctx=ctx, connection=conn)
@@ -1303,6 +1313,7 @@ class Profit(Cog):
         inventory = await record.inventory_manager.wait()
 
         pet_record = record.pet_manager.cached[pet]
+        await record.preload()
         async with ctx.db.acquire() as conn:
             await pet_record.add_energy(-energy, connection=conn)
             await inventory.add_item(item, connection=conn)
@@ -1456,6 +1467,7 @@ class Profit(Cog):
         ):
             notify = their_record.notifications_manager.add_notification
 
+            await record.preload()
             async with ctx.db.acquire() as conn:
                 await record.add_random_bank_space(10, 15, chance=0.6, connection=conn)
                 await record.add_random_exp(12, 17, chance=0.7, ctx=ctx, connection=conn)
@@ -2004,11 +2016,14 @@ class FishingView(UserView):
         remaining, broken = await inventory.deal_damage(self.tool, damage)
         quantity = inventory.cached.quantity_of(self.tool)
         repair = self.ctx.bot.tree.get_app_command('repair').mention
+        left = (
+            self.tool.get_sentence_chunk(quantity) if quantity
+            else f'no more {self.tool.get_display_name(bold=True, plural=True)}'
+        )
         # format the text differently if the pole broke
         return (
             f'**Your {self.tool.display_name} was damaged{extra} and it snapped in half!**\n'
-            f'{Emojis.Expansion.standalone} You have '
-            f'{self.tool.get_sentence_chunk(quantity or f"no more {self.tool.emoji} {self.tool.plural}")} remaining.'
+            f'{Emojis.Expansion.standalone} You have {left} remaining.'
             if broken else (
                 f'**Your {self.tool.display_name} was damaged{extra}!**\n'
                 f'{Emojis.Expansion.first} {damage:,} damage taken {Emojis.arrow} '
@@ -2040,6 +2055,7 @@ class FishingView(UserView):
 
             if not game.won:
                 self.stop()
+                await self.give_prizes()  # everything caught before this battle is still kept
                 # bare hands? 75% chance they survive and pay medical fees. 25% chance they die
                 if not self.tool or random.random() < 0.2:
                     if random.random() < 0.75:

@@ -36,7 +36,7 @@ from app.util.common import (
     walk_collection,
 )
 from app.util.pagination import EntryNavigableItem, NavigationRow
-from app.util.views import SimpleRefreshButton, StaticCommandButton, UserLayoutView
+from app.util.views import SimpleRefreshButton, StaticCommandButton, UserLayoutView, invoke_command
 from config import Emojis
 
 if TYPE_CHECKING:
@@ -69,7 +69,10 @@ class DiggingCog(Cog, name='Digging'):
     @group('dig', aliases={'shovel', 'di', 'mine', 'pickaxe', 'm'}, hybrid=True, expand_subcommands=True)
     async def dig(self, ctx: Context) -> None:
         """Dig up items from the ground and sell them for profit!"""
-        await self.dig_start.invoke(ctx)
+        if ctx.interaction:  # Only buttons can do this, so there are no arguments to parse
+            await invoke_command(self.dig_start, ctx, args=(), kwargs={}, nested=True)
+        else:
+            await self.dig_start.invoke(ctx)
 
     @dig.command('start', hybrid=True)
     @app_commands.describe(biome='The biome to dig in. Leave blank to dig in your default biome.')
@@ -116,8 +119,8 @@ class DiggingCog(Cog, name='Digging'):
         yield await state.generate_image(), session, REPLY, NO_EXTRA
         await session.wait()
 
+        record = await state.record.preload()
         async with ctx.db.acquire() as conn:
-            record = state.record
             await record.add_exp(session.xp_earned, ctx=ctx, connection=conn)
             await record.add_bank_space(session.bank_space_earned, connection=conn)
 
@@ -523,13 +526,18 @@ class BiomeActionRow(ui.ActionRow['BiomesView']):
     def __init__(self, parent: BiomesContainer) -> None:
         super().__init__()
         self.host: BiomesContainer = parent
-        if parent.digging.default_biome is parent.current_biome:
+        if parent.current_biome not in parent.digging.biomes:
+            self.remove_item(self.set_default_button)
+        elif parent.digging.default_biome is parent.current_biome:
             self.set_default_button.disabled = True
             self.set_default_button.label = 'Default Biome'
             self.set_default_button.style = discord.ButtonStyle.secondary
 
     @ui.button(label='Set as Default Biome', style=discord.ButtonStyle.success)
     async def set_default_button(self, interaction: TypedInteraction, _button: ui.Button) -> Any:
+        if self.host.current_biome not in self.host.digging.biomes:
+            return await interaction.response.send_message('You haven\'t unlocked that biome yet.', ephemeral=True)
+
         await self.host.record.update(dig_default_biome=self.host.current_biome.key)
         await interaction.response.edit_message(**await self.host.refresh())
         await interaction.followup.send(

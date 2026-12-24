@@ -9,6 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from discord.ext.commands import CommandError, HybridCommandError
+from discord.ext.commands.hybrid import HybridAppCommand
 from discord.utils import MISSING, async_all, maybe_coroutine as maybe_coro, maybe_coroutine
 
 from app.core.flags import ConsumeUntilFlag, FlagMeta, Flags
@@ -33,6 +34,7 @@ class Context(TypedContext):
 
     def __init__(self, **attrs) -> None:
         self._message: discord.Message | None = None
+        self.next_command: str | None = None  # Runs right after `use`, set by items which are used through a command
         super().__init__(**attrs)
 
     @property
@@ -558,7 +560,77 @@ class Command(commands.Command):
         return super().signature
 
 
+async def _invoke_hybrid(
+    self: _AppCommandOverride | _HybridAppCommand,
+    interaction: discord.Interaction,
+    namespace: app_commands.Namespace,
+) -> Any:
+    """Invokes the app command of a hybrid command, only releasing concurrency limits which were acquired."""
+    # Wrap the interaction into a Context
+    bot: Bot = interaction.client  # type: ignore
+
+    # Unfortunately, `get_context` has to be called for this to work.
+    # If someone doesn't inherit this to replace it with their custom class
+    # then this doesn't work.
+    interaction._baton = ctx = await bot.get_context(interaction)
+    command = self.wrapped
+    command.cog = self.binding
+    bot.dispatch('command', ctx)
+    value = None
+    prepared = callback_completed = False
+    try:
+        await command.prepare(ctx)
+        prepared = True
+        # This lies and just always passes a Context instead of an Interaction.
+        value = await self._do_call(ctx, ctx.kwargs)  # type: ignore
+        callback_completed = True
+    except app_commands.CommandSignatureMismatch:
+        raise
+    except (app_commands.TransformerError, app_commands.CommandInvokeError) as e:
+        if isinstance(e.__cause__, CommandError):
+            exc = e.__cause__
+        else:
+            exc = HybridCommandError(e)
+            exc.__cause__ = e
+        await command.dispatch_error(ctx, exc.with_traceback(e.__traceback__))
+    except app_commands.AppCommandError as e:
+        exc = HybridCommandError(e)
+        exc.__cause__ = e
+        await command.dispatch_error(ctx, exc.with_traceback(e.__traceback__))
+    except CommandError as e:
+        await command.dispatch_error(ctx, e)
+    finally:
+        # If this wasn't prepared, then either we never acquired a slot or it was already released.
+        # Releasing it again would free the slot of another invocation which is still running.
+        if prepared and command._max_concurrency is not None:
+            await command._max_concurrency.release(ctx.message)
+
+        if callback_completed:
+            await command.call_after_hooks(ctx)
+
+    if not ctx.command_failed:
+        bot.dispatch('command_completion', ctx)
+
+    interaction.command_failed = ctx.command_failed
+    return value
+
+
+class _HybridAppCommand(HybridAppCommand):
+    _invoke_with_namespace = _invoke_hybrid
+
+    @classmethod
+    def replace(cls, command: HybridCommand | HybridGroupCommand) -> None:
+        """Replaces the app command which discord.py has automatically created for a hybrid command, if any."""
+        app_command = command.app_command
+        if isinstance(app_command, app_commands.Group):
+            app_command = command._fallback_command
+        if type(app_command) is HybridAppCommand:
+            app_command.__class__ = cls
+
+
 class _AppCommandOverride(discord.app_commands.Command):
+    _invoke_with_namespace = _invoke_hybrid
+
     def __init__(self, source: HybridCommand | HybridGroupCommand, *args: Any, **kwargs: Any):
         self.wrapped = source
         self.binding = source.cog
@@ -619,55 +691,6 @@ class _AppCommandOverride(discord.app_commands.Command):
 
         return True
 
-    async def _invoke_with_namespace(self, interaction: discord.Interaction, namespace: app_commands.Namespace) -> Any:
-        # Wrap the interaction into a Context
-        bot: Bot = interaction.client  # type: ignore
-
-        # Unfortunately, `get_context` has to be called for this to work.
-        # If someone doesn't inherit this to replace it with their custom class
-        # then this doesn't work.
-        interaction._baton = ctx = await bot.get_context(interaction)
-        command = self.wrapped
-        command.cog = self.binding
-        bot.dispatch('command', ctx)
-        value = None
-        prepared = callback_completed = False
-        try:
-            await command.prepare(ctx)
-            prepared = True
-            # This lies and just always passes a Context instead of an Interaction.
-            value = await self._do_call(ctx, ctx.kwargs)  # type: ignore
-            callback_completed = True
-        except app_commands.CommandSignatureMismatch:
-            raise
-        except (app_commands.TransformerError, app_commands.CommandInvokeError) as e:
-            if isinstance(e.__cause__, CommandError):
-                exc = e.__cause__
-            else:
-                exc = HybridCommandError(e)
-                exc.__cause__ = e
-            await command.dispatch_error(ctx, exc.with_traceback(e.__traceback__))
-        except app_commands.AppCommandError as e:
-            exc = HybridCommandError(e)
-            exc.__cause__ = e
-            await command.dispatch_error(ctx, exc.with_traceback(e.__traceback__))
-        except CommandError as e:
-            await command.dispatch_error(ctx, e)
-        finally:
-            # If this wasn't prepared, then either we never acquired a slot or it was already released.
-            # Releasing it again would free the slot of another invocation which is still running.
-            if prepared and command._max_concurrency is not None:
-                await command._max_concurrency.release(ctx.message)
-
-            if callback_completed:
-                await command.call_after_hooks(ctx)
-
-        if not ctx.command_failed:
-            bot.dispatch('command_completion', ctx)
-
-        interaction.command_failed = ctx.command_failed
-        return value
-
 
 class HybridContext(Context):
     full_invoke: AsyncCallable[..., Any]
@@ -675,6 +698,10 @@ class HybridContext(Context):
 
 @discord.utils.copy_doc(commands.HybridCommand)
 class HybridCommand(Command, commands.HybridCommand):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        _HybridAppCommand.replace(self)
+
     def define_app_command(self, **kwargs: Any) -> Callable[[AsyncCallable[..., Any]], None]:
         def decorator(func: AsyncCallable[..., Any]) -> None:
             parent = kwargs.pop('parent', False)
@@ -740,6 +767,10 @@ class GroupCommand(commands.Group, Command):
 
 @discord.utils.copy_doc(commands.HybridGroup)
 class HybridGroupCommand(GroupCommand, commands.HybridGroup):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        _HybridAppCommand.replace(self)
+
     def define_app_command(self, **kwargs: Any) -> Callable[[AsyncCallable[..., Any]], None]:
         def decorator(func: AsyncCallable[..., Any]) -> None:
             guild_ids = kwargs.pop('guild_ids', None) or getattr(

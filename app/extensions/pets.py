@@ -5,7 +5,7 @@ import datetime
 import random
 import time
 from math import ceil
-from typing import Any, Final, Iterator, TYPE_CHECKING, cast
+from typing import Any, Collection, Final, Iterator, TYPE_CHECKING
 
 import aiohttp
 import discord
@@ -49,16 +49,16 @@ else:
         raise BadArgument(f'No pet named {query!r} found.')
 
 
+def _check_operations(ctx: Context, record: UserRecord, count: int) -> None:
+    expiry = record.pet_operations_cooldown_start + PetsCog.PET_MAX_OPERATIONS_WINDOW
+    if ctx.now <= expiry and record.pet_operations + count > PetsCog.PET_MAX_OPERATIONS_COUNT:
+        raise BadArgument(f'You have no more pet swaps remaining. They will replenish {format_dt(expiry, "R")}.')
+
+
 def has_operations(count: int):
     async def predicate(ctx: Context) -> bool:
-        record = await ctx.db.get_user_record(ctx.author.id)
-        expiry = record.pet_operations_cooldown_start + PetsCog.PET_MAX_OPERATIONS_WINDOW
-        if ctx.now > expiry or record.pet_operations + count <= PetsCog.PET_MAX_OPERATIONS_COUNT:
-            return True
-
-        raise BadArgument(
-            f'You have no more pet swaps remaining. They will replenish {format_dt(expiry, "R")}.'
-        )
+        _check_operations(ctx, await ctx.db.get_user_record(ctx.author.id), count)
+        return True
     return commands.check(predicate)
 
 
@@ -356,6 +356,39 @@ class PetsCog(Cog, name='Pets'):
         remaining = cls.PET_MAX_OPERATIONS_COUNT - record.pet_operations
         return f'You have {remaining / 2:g} pet swaps remaining.'
 
+    @classmethod
+    async def change_equipped(
+        cls, ctx: Context, record: UserRecord, *, added: Collection[Pet] = (), removed: Collection[Pet] = (),
+    ) -> str:
+        """Equips and unequips pets, returning how many pet swaps are left.
+
+        This makes sure that none of the limits are exceeded, since anything could have changed while waiting for the user.
+        """
+        pets = await record.pet_manager.wait()
+        async with pets.equip_lock:
+            equipped = {pet for pet, entry in pets.cached.items() if entry.equipped}
+            if equipped.intersection(added) or not equipped.issuperset(removed):
+                raise BadArgument('Your equipped pets have changed in the meantime, please try again.')
+
+            if added and len(equipped) + len(added) - len(removed) > record.max_equipped_pets:
+                raise BadArgument(f'You can only have {record.max_equipped_pets} pets equipped at once.')
+
+            operations = len(added) + len(removed)
+            _check_operations(ctx, record, operations)
+
+            async with ctx.db.transaction(record) as conn:
+                swaps = await cls.refresh_operations(ctx, record, operations, connection=conn)
+                query = 'UPDATE pets SET equipped = (pet = ANY($2::TEXT[])) WHERE user_id = $1 AND pet = ANY($3::TEXT[])'
+                keys = [pet.key for pet in added]
+                await conn.execute(query, record.user_id, keys, [*keys, *(pet.key for pet in removed)])
+
+            # Only changed after everything was saved, as the transaction could still fail before that
+            for pet in added:
+                pets.cached[pet].equipped = True
+            for pet in removed:
+                pets.cached[pet].equipped = False
+        return swaps
+
     @pets.command(name='equip', aliases={'+', 'e', 'eq', 'activate', 'add'}, hybrid=True)
     @app_commands.describe(pet='The pet to equip.')
     @has_operations(1)
@@ -382,9 +415,7 @@ class PetsCog(Cog, name='Pets'):
                 f'Use {swap_mention} to swap out a pet instead.'
             ), BAD_ARGUMENT
 
-        async with ctx.db.acquire() as conn:
-            await entry.update(equipped=True, connection=conn)
-            swaps = await self.refresh_operations(ctx, record, 1, connection=conn)
+        swaps = await self.change_equipped(ctx, record, added=[pet])
 
         ctx.bot.loop.create_task(ctx.thumbs())
         view = ui.View().add_item(StaticCommandButton(
@@ -410,9 +441,7 @@ class PetsCog(Cog, name='Pets'):
         if not entry.equipped:
             return f'Your **{pet.display}** is not equipped.', BAD_ARGUMENT
 
-        async with ctx.db.acquire() as conn:
-            await entry.update(equipped=False)
-            swaps = await self.refresh_operations(ctx, record, 1, connection=conn)
+        swaps = await self.change_equipped(ctx, record, removed=[pet])
 
         ctx.bot.loop.create_task(ctx.thumbs())
         return f'Unequipped your **{pet.display}**.\n{swaps}', REPLY
@@ -439,10 +468,7 @@ class PetsCog(Cog, name='Pets'):
         if equip_entry.equipped:
             return f'Your **{to_equip.display}** is already equipped.', BAD_ARGUMENT
 
-        async with ctx.db.acquire() as conn:
-            await unequip_entry.update(equipped=False, connection=conn)
-            await equip_entry.update(equipped=True, connection=conn)
-            swaps = await self.refresh_operations(ctx, record, 2, connection=conn)
+        swaps = await self.change_equipped(ctx, record, added=[to_equip], removed=[to_unequip])
 
         ctx.bot.loop.create_task(ctx.thumbs())
         return f'Swapped your **{to_unequip.display}** with your **{to_equip.display}**.\n{swaps}', REPLY
@@ -526,12 +552,10 @@ class EquipPetSelect(ui.Select):
         if operations == 0:
             return await interaction.response.send_message('No modifications made.', ephemeral=True)
 
-        expiry = self.record.pet_operations_cooldown_start + PetsCog.PET_MAX_OPERATIONS_WINDOW
-        if self.ctx.now <= expiry and self.record.pet_operations + operations > PetsCog.PET_MAX_OPERATIONS_COUNT:
-            return await interaction.response.send_message(
-                f'You have no more pet swaps remaining. They will replenish {format_dt(expiry, "R")}.',
-                ephemeral=True,
-            )
+        try:
+            _check_operations(self.ctx, self.record, operations)
+        except BadArgument as exc:
+            return await interaction.response.send_message(str(exc), ephemeral=True)
 
         remaining = (
             (PetsCog.PET_MAX_OPERATIONS_COUNT - self.record.pet_operations)
@@ -555,14 +579,10 @@ class EquipPetSelect(ui.Select):
                 view=None,
             )
 
-        cog: PetsCog = cast(self.ctx.cog, PetsCog)
-
-        async with self.ctx.db.acquire() as conn:
-            out = await cog.refresh_operations(self.ctx, self.record, operations, connection=conn)
-            for pet in added:
-                await self.pets.cached[pet].update(equipped=True, connection=conn)
-            for pet in removed:
-                await self.pets.cached[pet].update(equipped=False, connection=conn)
+        try:
+            out = await PetsCog.change_equipped(self.ctx, self.record, added=added, removed=removed)
+        except BadArgument as exc:
+            return await getattr(self.ctx, 'next_interaction').response.edit_message(content=str(exc), view=None)
 
         if self.host:
             await self.host.update()
@@ -739,6 +759,7 @@ class HuntBombButton(discord.ui.Button['HuntView']):
         view.finish()
 
         lost = f'lost your {self.net.get_display_name(bold=True)} and ' if self.net else ''
+        await view.record.preload()
         async with view.ctx.db.acquire() as conn:
             await view.record.inventory_manager.add_item(self.net, -1, connection=conn)
             await view.record.make_dead(
@@ -1081,6 +1102,7 @@ class FeedView(UserView):
             await self._do_feed(interaction, quantity)
 
     async def _do_feed(self, interaction: TypedInteraction, quantity: int) -> None:
+        await self.record.preload()
         quests = await self.record.quest_manager.wait()
         quantity = min(quantity, self.max)
         if quantity < 1:

@@ -341,19 +341,23 @@ def decode_grid(biome: Biome, raw: bytes, *, width: int = MISSING) -> list[list[
 
 
 class NavigationRow(ui.ActionRow['DiggingSession']):
-    @ui.button(style=ButtonStyle.secondary, emoji='\u2b05')
-    async def left(self, itx: TypedInteraction, _button: ui.Button) -> None:
-        x, y = self.view.state.position
-        cell = self.view.state.grid[y][x - 1]
-        if y < 0 or cell.is_empty:
-            self.view.state.position = (x - 1, y)
-            self.view.state.normalize()
-        else:
-            self.view.state.target = DiggingTarget.left
+    async def _go(self, itx: TypedInteraction, target: DiggingTarget, dx: int) -> None:
+        state = self.view.state
+        x, y = state.position
+        if 0 <= x + dx < state.GRID_WIDTH:  # the button could be outdated, e.g. if it was clicked twice
+            if y < 0 or state.grid[y][x + dx].is_empty:
+                state.position = (x + dx, y)
+                state.normalize()
+            else:
+                state.target = target
         self.view.container.update()
 
         image = await self.view.generate_image()
         await itx.response.edit_message(view=self.view, attachments=[image])
+
+    @ui.button(style=ButtonStyle.secondary, emoji='\u2b05')
+    async def left(self, itx: TypedInteraction, _button: ui.Button) -> None:
+        await self._go(itx, DiggingTarget.left, -1)
 
     @ui.button(style=ButtonStyle.secondary, emoji='\u23ec')
     async def down(self, itx: TypedInteraction, _button: ui.Button) -> None:
@@ -368,18 +372,7 @@ class NavigationRow(ui.ActionRow['DiggingSession']):
 
     @ui.button(style=ButtonStyle.secondary, emoji='\u27a1')
     async def right(self, itx: TypedInteraction, _button: ui.Button) -> None:
-        x, y = self.view.state.position
-        cell = self.view.state.grid[y][x + 1]
-        if y < 0 or cell.is_empty:
-            self.view.state.position = (x + 1, y)
-            self.view.state.normalize()
-            self.view.container.update()
-        else:
-            self.view.state.target = DiggingTarget.right
-        self.view.container.update()
-
-        image = await self.view.generate_image()
-        await itx.response.edit_message(view=self.view, attachments=[image])
+        await self._go(itx, DiggingTarget.right, 1)
 
 
 class TargetActionRow(ui.ActionRow['DiggingSession']):
@@ -552,8 +545,9 @@ class DiggingContainer(ui.Container['DiggingSession']):
             row.down.disabled = False
 
         if y >= 0:
-            row.left.emoji = '\u2b05' if not left_cell.is_empty else '\u23ea'  # view if .. else move
-            row.right.emoji = '\u27a1' if not right_cell.is_empty else '\u23e9'  # view if .. else move
+            # view if .. else move. There is no cell beyond the edges, where these buttons are disabled anyway
+            row.left.emoji = '\u23ea' if left_cell and left_cell.is_empty else '\u2b05'
+            row.right.emoji = '\u23e9' if right_cell and right_cell.is_empty else '\u27a1'
         else:
             row.left.emoji = '\u23ea'  # 'Move Left'
             row.right.emoji = '\u23e9'  # 'Move Right'
@@ -705,6 +699,9 @@ class PlaceDrillSelect(ui.Select['ActiveDrillsView']):
 
     async def callback(self, itx: TypedInteraction) -> None:
         view = self.view  # Removing this item from the view would unset it
+        if self.state.surfaced:  # This menu stays open when the session ends
+            return await DiggingSession.send_ended(itx)
+
         drill_id = int(self.values[0])
         if drill_id < 0:
             return await itx.response.defer()
@@ -716,7 +713,8 @@ class PlaceDrillSelect(ui.Select['ActiveDrillsView']):
         if any(manifest.x == self.state.x for manifest in self.state.drills):
             return await itx.response.send_message('You already have a drill placed here.', ephemeral=True)
 
-        await self.state.place_drill(drill)
+        if not await self.state.place_drill(drill):
+            return await DiggingSession.send_ended(itx)
         self.host.update()
         view.update()
         await itx.response.edit_message(view=view)
@@ -1346,18 +1344,6 @@ class DiggingState:
         return self.grid[y][x]
 
     @property
-    def can_dig_target(self) -> bool:
-        """Whether the user is able to dig the target cell with what they have right now."""
-        cell = self.target_cell
-        if cell is None or self.stamina <= 0:
-            return False
-        if cell.item is None:
-            return True
-        if cell.item.type is ItemType.ore and self.pickaxe is None:
-            return False
-        return self.backpack_occupied + cell.item.volume <= self.backpack.capacity
-
-    @property
     def x(self) -> int:
         """GRID x coordinate of the current position."""
         return self.position[0]
@@ -1601,11 +1587,6 @@ class DiggingState:
             self.grid.append(self.generate_row(len(self.grid)))
 
         self.position = self.target_xy
-        if self.target in (DiggingTarget.left, DiggingTarget.right):
-            tx, _ty = self.target_xy
-            if not (0 <= tx < self.GRID_WIDTH):
-                self.target = DiggingTarget.down
-
         self.normalize()
         return out
 
@@ -1620,6 +1601,13 @@ class DiggingState:
                 while manifest.y <= self.y and self.grid[manifest.y + 1][manifest.x].is_empty:
                     manifest.y += 1
         self.target = target
+        self._reset_target_at_edge()
+
+    def _reset_target_at_edge(self) -> None:
+        """Targets the cell below if the current target is outside of the grid."""
+        x, _ = self.target_xy
+        if not 0 <= x < self.GRID_WIDTH:
+            self.target = DiggingTarget.down
 
     def cascading_dig(self, total_hp: int) -> tuple[int, Reward]:
         # keep digging down and collecting until total_hp is 0.
@@ -1751,14 +1739,22 @@ class DiggingState:
 
         return total_hp, added
 
-    async def place_drill(self, drill: DiggingDrillRecord, *, position: tuple[int, int] | None = None) -> None:
+    async def place_drill(self, drill: DiggingDrillRecord, *, position: tuple[int, int] | None = None) -> bool:
+        """Places a drill in this session. Returns ``False`` if the session has already ended."""
         assert drill.battery_minutes_remaining > 0
+        if self.surfaced:
+            return False
 
         async with self.record.db.acquire() as conn:
             await drill.place(self.biome, connection=conn)
+            if self.surfaced:  # The session ended in the meantime, so nothing else will ever recall this drill
+                await drill.recharge(connection=conn)
+                return False
+
             position = self.position if position is None else position
             self.drills.append(DrillRenderManifest(*position, drill))
             await self.biome_record.save(connection=conn)
+        return True
 
     def _flatten_coordinate(self, x: int, y: int) -> int:
         return y * self.GRID_WIDTH + x
@@ -1813,6 +1809,7 @@ class DiggingState:
             for coord, drill_id in data.drills
             if drill_id in cached_drills and cached_drills[drill_id].is_drilling_in(biome)
         ]
+        self._reset_target_at_edge()
         return self
 
     @classmethod

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 from collections import defaultdict
+from copy import copy
 from functools import partial
 from textwrap import dedent
 from typing import Any, Callable, Literal, NamedTuple, ValuesView, TYPE_CHECKING, TypeAlias
@@ -71,6 +72,7 @@ from app.util.views import (
     ModalButton,
     StaticCommandButton,
     UserView,
+    invoke_command,
 )
 from config import Colors, Emojis
 
@@ -1107,7 +1109,14 @@ class Transactions(Cog):
         await record.add_random_exp(10, 15, chance=0.5, ctx=ctx)
         await record.add_random_bank_space(10, 15, chance=0.4)
         await item.use(ctx, quantity)
-        await ctx.thumbs()
+        if not ctx.next_command:
+            await ctx.thumbs()
+
+    @use.after_invoke
+    async def after_use(self, ctx: Context) -> None:
+        # Digging can take a while, so this must not prevent the user from making transactions or using other items
+        if ctx.next_command:
+            await invoke_command(ctx.bot.get_command(ctx.next_command), copy(ctx), args=(), kwargs={})
 
     @use.define_app_command()
     @app_commands.describe(
@@ -1651,8 +1660,9 @@ class PrestigeView(UserView):
 
     async def _prestige(self, interaction: TypedInteraction, _button: discord.ui.Button) -> Any:
         crate = Items.mythic_crate if self.next_prestige % 5 == 0 else Items.legendary_crate
+        orbs = 50 + 50 * self.next_prestige
         receive = (
-            f'- {Emojis.orb} **{50 + 50 * self.next_prestige:,} orbs**,\n'
+            f'- {Emojis.orb} **{orbs:,} orbs**,\n'
             f'- {Items.banknote.get_sentence_chunk(self.next_prestige)},\n'
             f'- {crate.get_sentence_chunk()},\n'
             f'- {self.next_prestige * 50}% faster bank space gain,\n'
@@ -1701,6 +1711,7 @@ class PrestigeView(UserView):
             await self.record.update(
                 wallet=0, bank=0, max_bank=100, prestige=self.next_prestige, connection=conn,
             )
+            await self.record.add(orbs=orbs, connection=conn)
             inventory = self.record.inventory_manager
             await inventory.wipe(connection=conn)
             await crops.wipe_keeping_land(connection=conn)

@@ -7,7 +7,7 @@ from datetime import timedelta
 from math import cos, degrees, pi, sin
 from io import BytesIO
 from logging import getLogger
-from typing import ClassVar, TypeVar, TYPE_CHECKING
+from typing import Any, ClassVar, TypeVar, TYPE_CHECKING
 
 import discord
 from PIL import Image
@@ -217,7 +217,8 @@ class WheelActionRow(ui.ActionRow['WheelView']):
 
     def update(self) -> None:
         self.clear_items()
-        total_spins = self.view.record.wheel_spins_this_cycle
+        # If a reset was postponed, then the free spin is already available
+        total_spins = 0 if self.view.is_reset_due else self.view.record.wheel_spins_this_cycle
         if total_spins and self.host.has_free_vote_spin:
             self.add_item(self.vote_spin)
             return
@@ -261,11 +262,12 @@ class WheelActionRow(ui.ActionRow['WheelView']):
                 await conn.fetchrow('SELECT * FROM users WHERE user_id = $1 FOR UPDATE', record.user_id),
             )
             if voted:
-                if not self.host.has_free_vote_spin:
+                if not self.host.has_free_vote_spin or self.view.is_reset_due:
                     return None
                 await record.update(redeemed_vote_wheel_spin=True, connection=conn)
             else:
-                if record.wheel_spins_this_cycle != expected_spins:
+                # If the wheel has reset in the meantime, then its prices and rewards aren't valid anymore
+                if self.view.is_reset_due or record.wheel_spins_this_cycle != expected_spins:
                     return None
                 if record.orbs < orbs:
                     return None
@@ -284,8 +286,7 @@ class WheelActionRow(ui.ActionRow['WheelView']):
         await interaction.response.defer()
         reward = await self._claim_spin(voted=voted, price=price or 0, orbs=orbs or 0, expected_spins=expected_spins)
         if reward is None:
-            await self.host.update()
-            await interaction.edit_original_response(view=self.view)
+            await interaction.edit_original_response(**await self.host.refresh())
             await interaction.followup.send('This wheel was outdated, so I\'ve refreshed it.', ephemeral=True)
             return False
 
@@ -305,7 +306,8 @@ class WheelActionRow(ui.ActionRow['WheelView']):
         finally:
             self.set_disabled(False)
 
-        await self.host.update()
+        # This never resets the wheel, or else it would show something different than what was just won
+        self.host.update()
         try:
             await interaction.edit_original_response(
                 view=self.view,
@@ -386,8 +388,8 @@ class RefreshButton(ui.Button['WheelView']):
         self.host: WheelContainer = parent
 
     async def callback(self, interaction: TypedInteraction) -> None:
-        await self.host.update()
-        await interaction.response.edit_message(view=self.view)
+        await interaction.response.defer()  # Images have to be downloaded if the wheel resets
+        await interaction.edit_original_response(**await self.host.refresh())
 
 
 class WheelContainer(ui.Container['WheelView']):
@@ -431,15 +433,19 @@ class WheelContainer(ui.Container['WheelView']):
             return True
         return False
 
-    async def update(self) -> None:
+    async def refresh(self) -> dict[str, Any]:
+        """Resets the wheel if it is time to do so, then returns what to edit the message with."""
+        view = self.view
+        kwargs = {}
+        if view.is_reset_due:
+            await view.reset()
+            kwargs['attachments'] = [await self.wheel.render_preview()]
+        self.update()
+        return dict(view=view, **kwargs)
+
+    def update(self) -> None:
         self.clear_items()
         self.accent_colour = self.COLORS[self.wheel.choice] if self.wheel.spins else None
-        if discord.utils.utcnow() >= self.view.record.wheel_resets_at:
-            expiry = self.view.record.wheel_resets_at + WHEEL_RESET_INTERVAL
-            while discord.utils.utcnow() >= expiry:
-                expiry += WHEEL_RESET_INTERVAL
-            await self.view.record.update(wheel_resets_at=expiry)
-            await self.view.reroll()
 
         self.add_item(ui.Section(
             f'## {self.view.ctx.author.display_name}\'s Wheel\n'
@@ -501,7 +507,24 @@ class WheelView(UserLayoutView):
         self.rewards.extend(Reward(items={item: 1}) for item in weighted_sample(4, ITEM_REWARDS))
         random.shuffle(self.rewards)
 
+    @property
+    def is_reset_due(self) -> bool:
+        return utcnow() >= self.record.wheel_resets_at
+
+    async def reset(self) -> None:
+        """Starts a new cycle, which has different rewards and another free spin."""
+        expiry = self.record.wheel_resets_at + WHEEL_RESET_INTERVAL
+        while utcnow() >= expiry:
+            expiry += WHEEL_RESET_INTERVAL
+        await self.record.update(
+            wheel_resets_at=expiry,
+            wheel_spins_this_cycle=0,
+            redeemed_vote_wheel_spin=False,
+        )
+        await self.reroll()
+
     async def reroll(self) -> None:
+        self.wheel.spins = 0  # whatever was won before isn't on the wheel anymore
         self.roll_rewards()
         await self.record.set_wheel_rewards(self.rewards)
         await self.wheel.prepare(self.rewards, self.ctx.bot.session)
@@ -510,20 +533,12 @@ class WheelView(UserLayoutView):
         if self.record.wheel_resets_at is None:
             await self.record.update(wheel_resets_at=self.ctx.now + WHEEL_RESET_INTERVAL)
             await self.reroll()
-        elif self.record.wheel_resets_at < self.ctx.now:
-            expiry = self.record.wheel_resets_at + WHEEL_RESET_INTERVAL
-            while discord.utils.utcnow() >= expiry:
-                expiry += WHEEL_RESET_INTERVAL
-            await self.record.update(
-                wheel_resets_at=expiry,
-                wheel_spins_this_cycle=0,
-                redeemed_vote_wheel_spin=False,
-            )
-            await self.reroll()
+        elif self.is_reset_due:
+            await self.reset()
         elif not self.record.wheel_rewards:
             await self.reroll()
         else:
             self.rewards = self.record.wheel_rewards
             await self.wheel.prepare(self.rewards, self.ctx.bot.session)
 
-        await self.container.update()
+        self.container.update()
