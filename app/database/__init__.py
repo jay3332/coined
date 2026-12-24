@@ -2518,6 +2518,15 @@ class DiggingManager:
         await self._record.quest_manager.wait()
         return await self.wait()
 
+    async def apply_drills(self) -> None:
+        """Applies and saves the work drills have done, as this is otherwise only done while a session is open."""
+        for biome in list(self.biomes.values()):
+            if not biome.active_drills or biome.state is None or biome.state.surfaced:
+                continue
+            async with self._record.db.acquire() as conn:
+                await biome.state.apply_drills(conn)
+                await biome.save(connection=conn)
+
     async def add_biome(self, biome: Biome, *, connection: asyncpg.Connection | None = None) -> DiggingBiome:
         """Adds a new biome to the user's digging biomes, or returns the existing record if it exists."""
         if biome in self.biomes:

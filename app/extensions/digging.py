@@ -141,7 +141,7 @@ class DiggingCog(Cog, name='Digging'):
             browsing = biome or digging.default_biome
 
         view = BiomesView(ctx, record, browsing=browsing)
-        yield view.container.update(), REPLY, NO_EXTRA
+        yield await view.container.refresh(), REPLY, NO_EXTRA
         await view.wait()
 
     @dig_biomes.command('list', aliases=('ls', 'l', 'all'), hybrid=True)
@@ -152,7 +152,7 @@ class DiggingCog(Cog, name='Digging'):
         await record.digging_manager.wait_for_dependencies()
 
         view = BiomesView(ctx, record, browsing=None)
-        yield view.container.update(), REPLY, NO_EXTRA
+        yield await view.container.refresh(), REPLY, NO_EXTRA
         await view.wait()
 
     @dig.command('backpacks', aliases=('bp', 'backpack'), hybrid=True)
@@ -458,7 +458,7 @@ class UnlockBiomeButton(ui.Button['BiomesView']):
                 await req.price.charge(record, connection=conn)
                 await self.host.digging.add_biome(self.biome, connection=conn)
 
-            kwargs = self.host.update()
+            kwargs = await self.host.refresh()
             await interaction.response.edit_message(
                 content=f'Unlocked the **{self.biome.name}** biome for {req.price.principal_chunk}.',
                 view=ui.View(timeout=60).add_item(StaticCommandButton(
@@ -507,7 +507,7 @@ class BiomesListActionRow(ui.ActionRow['BiomesView']):
     @ui.button(label='Info')
     async def info_button(self, interaction: TypedInteraction, _btn) -> Any:
         self.host.biome_idx = self._idx
-        await interaction.response.edit_message(**self.host.update())
+        await interaction.response.edit_message(**await self.host.refresh())
 
 
 class UpdateBiomesViewButton(ui.Button['BiomesView']):
@@ -516,7 +516,7 @@ class UpdateBiomesViewButton(ui.Button['BiomesView']):
         self.host: BiomesContainer = parent
 
     async def callback(self, interaction: TypedInteraction) -> Any:
-        await interaction.response.edit_message(**self.host.update())
+        await interaction.response.edit_message(**await self.host.refresh())
 
 
 class BiomeActionRow(ui.ActionRow['BiomesView']):
@@ -531,7 +531,7 @@ class BiomeActionRow(ui.ActionRow['BiomesView']):
     @ui.button(label='Set as Default Biome', style=discord.ButtonStyle.success)
     async def set_default_button(self, interaction: TypedInteraction, _button: ui.Button) -> Any:
         await self.host.record.update(dig_default_biome=self.host.current_biome.key)
-        await interaction.response.edit_message(**self.host.update())
+        await interaction.response.edit_message(**await self.host.refresh())
         await interaction.followup.send(
             f'Set **{self.host.current_biome.display}** as your default biome.',
             ephemeral=True,
@@ -539,7 +539,7 @@ class BiomeActionRow(ui.ActionRow['BiomesView']):
 
     @ui.button(emoji=Emojis.refresh, style=discord.ButtonStyle.secondary)
     async def refresh(self, interaction: TypedInteraction, _button: ui.Button) -> Any:
-        await interaction.response.edit_message(**self.host.update())
+        await interaction.response.edit_message(**await self.host.refresh())
 
 
 class BiomeNavigationRow(ui.ActionRow['BiomesView']):
@@ -569,7 +569,7 @@ class BiomeNavigationRow(ui.ActionRow['BiomesView']):
     @ui.button(emoji=Emojis.menu, style=discord.ButtonStyle.secondary)
     async def list_biomes(self, interaction: TypedInteraction, _btn) -> Any:
         self.host.biome_idx = None
-        await interaction.response.edit_message(**self.host.update())
+        await interaction.response.edit_message(**await self.host.refresh())
 
     @ui.button(label='Previous Biome', style=discord.ButtonStyle.secondary)
     async def previous_button(self, interaction: TypedInteraction, _btn) -> Any:
@@ -578,7 +578,7 @@ class BiomeNavigationRow(ui.ActionRow['BiomesView']):
             container.biome_idx = len(BIOME_ORDER)
 
         container.biome_idx -= 1
-        await interaction.response.edit_message(**container.update())
+        await interaction.response.edit_message(**await container.refresh())
 
     @ui.button(label='Next Biome', style=discord.ButtonStyle.secondary)
     async def next_button(self, interaction: TypedInteraction, _btn) -> Any:
@@ -590,7 +590,7 @@ class BiomeNavigationRow(ui.ActionRow['BiomesView']):
             container.biome_idx = -1
 
         container.biome_idx += 1
-        await interaction.response.edit_message(**container.update())
+        await interaction.response.edit_message(**await container.refresh())
 
 
 class BiomesContainer(ui.Container['BiomesView']):
@@ -759,6 +759,11 @@ class BiomesContainer(ui.Container['BiomesView']):
         if self.current_biome is None:
             return self._update_biomes_list()
         return self._update_biomes_view()
+
+    async def refresh(self) -> dict[str, Any]:
+        """Updates this container with the latest progress of all drills."""
+        await self.digging.apply_drills()
+        return self.update()
 
 
 def _get_line(emoji: str, current: int, required: int, text: str) -> str:
