@@ -30,7 +30,7 @@ from discord.utils import format_dt
 from app.data.pets import Pet, Pets, generate_pet_weights
 from app.util.common import get_by_key, humanize_duration, humanize_list, ordinal, pluralize
 from app.util.structures import DottedDict
-from config import Emojis
+from config import Emojis, app_emoji
 
 if TYPE_CHECKING:
     import asyncpg
@@ -1043,6 +1043,150 @@ class Items:
         sell=5000,
         rarity=ItemRarity.epic,
         hp=54,
+    )
+
+    # Tundra Biome
+
+    snow = Item(
+        type=ItemType.dirt,
+        key='snow',
+        name='Snow',
+        plural='Snow',
+        emoji=app_emoji('snow', 1585510225237254184, staging=1585510000879607970),
+        description='A chunk of snow that was dug up from the tundra. Do not eat the yellow ones.',
+        rarity=ItemRarity.common,
+        sell=40,
+        hp=25,
+    )
+
+    packed_snow = Item(
+        type=ItemType.dirt,
+        key='packed_snow',
+        name='Packed Snow',
+        plural='Packed Snow',
+        emoji=app_emoji('packed_snow', 1585510222196117545, staging=1585509997461373061),
+        description='Snow that has been squished together by all of the snow above it.',
+        rarity=ItemRarity.common,
+        sell=80,
+        hp=40,
+    )
+
+    permafrost = Item(
+        type=ItemType.dirt,
+        key='permafrost',
+        name='Permafrost',
+        plural='Permafrost',
+        emoji=app_emoji('permafrost', 1585510223567651009, staging=1585509999273181317),
+        description='Soil and rocks that have been frozen solid for thousands of years.',
+        rarity=ItemRarity.uncommon,
+        sell=150,
+        hp=60,
+    )
+
+    frozen_fossil = Item(
+        type=ItemType.dirt,
+        key='frozen_fossil',
+        name='Frozen Fossil Rock',
+        emoji=app_emoji('frozen_fossil', 1585510215800070234, staging=1585509991929086075),
+        description='Ancient creatures were perfectly preserved in this ice.',
+        rarity=ItemRarity.rare,
+        sell=300,
+        hp=80,
+    )
+
+    blue_ice = Item(
+        type=ItemType.dirt,
+        key='blue_ice',
+        name='Blue Ice',
+        plural='Blue Ice',
+        emoji=app_emoji('blue_ice', 1585510214399041536, staging=1585509991123517530),
+        description='Ice so dense that all of the air was squeezed out of it.',
+        rarity=ItemRarity.epic,
+        sell=600,
+        hp=105,
+    )
+
+    aurorite = Item(
+        type=ItemType.dirt,
+        key='aurorite',
+        name='Aurorite',
+        plural='Aurorite',
+        emoji=app_emoji('aurorite', 1585510212461404211, staging=1585509989982675024),
+        description='A crystal which glows like the northern lights. This is the deepest layer of the tundra biome.',
+        rarity=ItemRarity.legendary,
+        sell=1000,
+        hp=140,
+    )
+
+    snow_flea = Item(
+        type=ItemType.miscellaneous,
+        key='snow_flea',
+        name='Snow Flea',
+        emoji=app_emoji('snow_flea', 1585510226465915031, staging=1585510002070921286),
+        description='These tiny bugs hop around on snow. At least they do not bite.',
+        rarity=ItemRarity.common,
+        sell=400,
+        hp=15,
+        energy=4,
+    )
+
+    ice_worm = Worm(
+        key='ice_worm',
+        name='Ice Worm',
+        emoji=app_emoji('ice_worm', 1585510217851080734, staging=1585509993585836072),
+        description='These worms live inside of glaciers and melt if they get too warm.',
+        rarity=ItemRarity.common,
+        sell=800,
+        hp=35,
+        energy=12,
+    )
+
+    woolly_bear = Item(
+        type=ItemType.miscellaneous,
+        key='woolly_bear',
+        name='Woolly Bear',
+        emoji=app_emoji('woolly_bear', 1585510227829334036, staging=1585510003710758997),
+        description='Not a bear, but a fuzzy caterpillar that survives being frozen every winter.',
+        rarity=ItemRarity.uncommon,
+        sell=1200,
+        hp=50,
+        energy=20,
+    )
+
+    lemming = Item(
+        type=ItemType.miscellaneous,
+        key='lemming',
+        name='Lemming',
+        emoji=app_emoji('lemming', 1585510218954055774, staging=1585509994948726864),
+        description='A fluffy rodent that spends the winter in tunnels beneath the snow.',
+        rarity=ItemRarity.rare,
+        sell=2000,
+        hp=65,
+        energy=32,
+    )
+
+    mammoth_tusk = Item(
+        type=ItemType.collectible,
+        key='mammoth_tusk',
+        name='Mammoth Tusk',
+        emoji=app_emoji('mammoth_tusk', 1585510220850003968, staging=1585509996517527612),
+        description='A tusk from a woolly mammoth, kept in great shape by the cold.',
+        rarity=ItemRarity.legendary,
+        sell=12000,
+        hp=90,
+        volume=2,
+    )
+
+    amethyst = Ore(
+        key='amethyst',
+        name='Amethyst',
+        plural='Amethyst',
+        emoji=app_emoji('amethyst', 1585510211160899655, staging=1585509988586225816),
+        description='A bright purple crystal which only forms in the tundra.',
+        rarity=ItemRarity.epic,
+        sell=4000,
+        hp=18,
+        volume=2,
     )
 
     shovel: Item[ToolMetadata] = Item(

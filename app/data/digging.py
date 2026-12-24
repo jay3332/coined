@@ -429,6 +429,168 @@ class Biomes:
         orb_multiplier=1.5,
     )
 
+    tundra = Biome(
+        key='tundra',
+        name='Tundra',
+        emoji='\U0001f3d4\ufe0f',
+        description='Freezing cold and tough to dig through, but worth it',
+        unlock_requirements=UnlockRequirements(level=20, orbs=250),
+        entry_price=5_000,
+        layers=[
+            Layer(
+                depth=0,
+                items={
+                    None: 1.0,
+                    # shovel-based:
+                    Items.snow_flea: 0.3,
+                    Items.ice_worm: 0.12,
+                    Items.woolly_bear: 0.04,
+                    Items.lemming: 0.015,
+                    Items.mammoth_tusk: 0.004,
+                    Items.ancient_relic: 0.006,
+                    # pickaxe-based:
+                    Items.silver: 0.5,
+                    Items.gold: 0.4,
+                    Items.obsidian: 0.2,
+                    Items.emerald: 0.08,
+                    Items.ruby: 0.08,
+                    Items.amethyst: 0.06,
+                    Items.diamond: 0.04,
+                },
+                dirt=Items.snow,
+                dirt_color=(238, 246, 251),
+                grain_color=(195, 218, 232),
+            ),
+            Layer(
+                depth=20,
+                items={
+                    None: 0.85,
+                    # shovel-based:
+                    Items.snow_flea: 0.4,
+                    Items.ice_worm: 0.2,
+                    Items.woolly_bear: 0.08,
+                    Items.lemming: 0.03,
+                    Items.mammoth_tusk: 0.01,
+                    Items.ancient_relic: 0.012,
+                    # pickaxe-based:
+                    Items.silver: 0.5,
+                    Items.gold: 0.5,
+                    Items.obsidian: 0.3,
+                    Items.emerald: 0.15,
+                    Items.ruby: 0.15,
+                    Items.amethyst: 0.12,
+                    Items.diamond: 0.07,
+                },
+                dirt=Items.packed_snow,
+                dirt_color=(211, 229, 240),
+                grain_color=[(157, 189, 210), (237, 246, 251)],
+                grain_density=8,
+            ),
+            Layer(
+                depth=40,
+                items={
+                    None: 0.7,
+                    # shovel-based:
+                    Items.snow_flea: 0.5,
+                    Items.ice_worm: 0.3,
+                    Items.woolly_bear: 0.15,
+                    Items.lemming: 0.06,
+                    Items.mammoth_tusk: 0.02,
+                    Items.ancient_relic: 0.02,
+                    # pickaxe-based:
+                    Items.silver: 0.5,
+                    Items.gold: 0.6,
+                    Items.obsidian: 0.4,
+                    Items.emerald: 0.25,
+                    Items.ruby: 0.25,
+                    Items.amethyst: 0.2,
+                    Items.diamond: 0.12,
+                },
+                dirt=Items.permafrost,
+                dirt_color=(111, 116, 128),
+                grain_color=[(82, 88, 100), (169, 216, 236), (141, 154, 166)],
+                grain_density=10,
+            ),
+            Layer(
+                depth=60,
+                items={
+                    None: 0.55,
+                    # shovel-based:
+                    Items.snow_flea: 0.5,
+                    Items.ice_worm: 0.4,
+                    Items.woolly_bear: 0.25,
+                    Items.lemming: 0.1,
+                    Items.mammoth_tusk: 0.05,
+                    Items.ancient_relic: 0.03,
+                    # pickaxe-based:
+                    Items.silver: 0.5,
+                    Items.gold: 0.7,
+                    Items.obsidian: 0.5,
+                    Items.emerald: 0.35,
+                    Items.ruby: 0.35,
+                    Items.amethyst: 0.3,
+                    Items.diamond: 0.18,
+                },
+                dirt=Items.frozen_fossil,
+                dirt_color=(168, 195, 210),
+                grain_color=[(134, 168, 187), (230, 241, 245)],
+                grain_density=10,
+            ),
+            Layer(
+                depth=80,
+                items={
+                    None: 0.4,
+                    # shovel-based:
+                    Items.snow_flea: 0.5,
+                    Items.ice_worm: 0.5,
+                    Items.woolly_bear: 0.35,
+                    Items.lemming: 0.18,
+                    Items.mammoth_tusk: 0.08,
+                    Items.ancient_relic: 0.05,
+                    # pickaxe-based:
+                    Items.silver: 0.5,
+                    Items.gold: 0.7,
+                    Items.obsidian: 0.6,
+                    Items.emerald: 0.45,
+                    Items.ruby: 0.45,
+                    Items.amethyst: 0.4,
+                    Items.diamond: 0.25,
+                },
+                dirt=Items.blue_ice,
+                dirt_color=(111, 191, 230),
+                grain_color={(217, 243, 253): 2, (63, 143, 189): 1},
+                grain_density=9,
+            ),
+            Layer(
+                depth=100,
+                items={
+                    None: 0.3,
+                    # shovel-based:
+                    Items.snow_flea: 0.4,
+                    Items.ice_worm: 0.5,
+                    Items.woolly_bear: 0.45,
+                    Items.lemming: 0.3,
+                    Items.mammoth_tusk: 0.12,
+                    Items.ancient_relic: 0.07,
+                    # pickaxe-based:
+                    Items.silver: 0.5,
+                    Items.gold: 0.7,
+                    Items.obsidian: 0.7,
+                    Items.emerald: 0.55,
+                    Items.ruby: 0.55,
+                    Items.amethyst: 0.5,
+                    Items.diamond: 0.35,
+                },
+                dirt=Items.aurorite,
+                dirt_color=(45, 74, 120),
+                grain_color={(89, 223, 180): 2, (138, 116, 220): 2, (214, 255, 233): 1},
+                grain_density=11,
+            ),
+        ],
+        ore_hp_multiplier=5,
+        orb_multiplier=2,
+    )
+
 
 class Backpack(NamedTuple):
     name: str

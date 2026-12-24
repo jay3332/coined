@@ -19,10 +19,18 @@ __all__ = (
     'Colors',
     'DatabaseConfig',
     'Emojis',
+    'app_emoji',
     'token',
 )
 
 beta: bool = system() != 'Linux'
+
+
+def app_emoji(name: str, production: int, *, staging: int) -> str:
+    """Formats an emoji uploaded to the application itself, which other applications (such as staging) can't use."""
+    return f'<:{name}:{staging if beta else production}>'
+
+
 
 name: str = 'Coined'
 version: str = '0.0.0'
