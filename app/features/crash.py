@@ -275,7 +275,7 @@ class CrashView(UserView):
                 f'({Emojis.coin} **{player.profit:+,}**)'
             )
         if finished:
-            return f'\U0001f4a5 {player.user.mention} lost {Emojis.coin} **{player.bet:,}**'
+            return f'{Emojis.disabled} {player.user.mention} lost {Emojis.coin} **{player.bet:,}**'
 
         auto = f' \u2022 auto **{player.auto:.2f}x**' if player.auto else ''
         return f'{Emojis.warning} {player.user.mention} bet {Emojis.coin} **{player.bet:,}**{auto}'
