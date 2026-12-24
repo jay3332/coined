@@ -243,5 +243,6 @@ class SimpleRefreshButton(discord.ui.Button):
         self._update_callback = update_callback
 
     async def callback(self, interaction: TypedInteraction) -> None:
+        view = self.view  # Updating might remove this item from the view, which would unset it
         await discord.utils.maybe_coroutine(self._update_callback)
-        await interaction.response.edit_message(view=self.view)
+        await interaction.response.edit_message(view=view)
