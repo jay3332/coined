@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import cached_property
 from logging import getLogger
-from typing import Any, Final, Literal, TYPE_CHECKING
+from typing import Any, Final, Literal, NamedTuple, TYPE_CHECKING
 
 import asyncpg
 import discord
@@ -21,6 +21,7 @@ from discord.utils import format_dt, utcnow
 from app.core import BAD_ARGUMENT, Cog, Context, HybridContext, REPLY, group, simple_cooldown
 from app.core.helpers import EPHEMERAL
 from app.database import NotificationData, WordTrapMode
+from app.util.common import converter
 from app.util.converters import CaseInsensitiveMemberConverter, NotAnInteger, NotEnough, PastMinimum, get_amount
 from app.util.structures import LockWithReason
 from app.util.views import ModalButton, UserView
@@ -88,6 +89,27 @@ def word_pattern(word: str) -> re.Pattern[str]:
     escaped = re.escape(word)
     # [^\W_] is \w without underscores, as those are used for _italics_
     return re.compile(escaped if _UNSPACED.search(word) else rf'(?<![^\W_]){escaped}(?![^\W_])')
+
+
+class TrapArguments(NamedTuple):
+    user: discord.Member
+    word: str | None = None
+    stake: str | None = None
+
+
+@converter
+async def TrapArgumentsConverter(ctx: Context, argument: str) -> TrapArguments:
+    """Parses ``<user>`` or ``<user> <word> <stake>``. Names can have spaces in them, with or without quotes."""
+    convert = CaseInsensitiveMemberConverter().convert
+    argument = argument.strip()
+
+    try:
+        return TrapArguments(await convert(ctx, argument.strip('"')))
+    except commands.MemberNotFound:
+        match argument.rsplit(maxsplit=2):
+            case user, word, stake:
+                return TrapArguments(await convert(ctx, user.strip('"')), word, stake)
+        raise
 
 
 class Outcome(Enum):
@@ -570,15 +592,53 @@ class Traps(Cog):
 
         return embed, REPLY, EPHEMERAL
 
-    @trap.command('set', aliases={'add', 'create', 'new'}, hybrid=True, with_app_command=False)
+    @trap.command(
+        'set', aliases={'add', 'create', 'new'}, usage='<user> [word] [stake]', hybrid=True, with_app_command=False,
+    )
     @commands.guild_only()
     @simple_cooldown(1, 30)
-    async def trap_set(self, ctx: Context, *, user: CaseInsensitiveMemberConverter) -> CommandResponse:
-        """Bet that someone will say a secret word within 24 hours."""
-        # The word can't be an argument here, as everyone would see it
+    async def trap_set(self, ctx: Context, *, user: TrapArgumentsConverter) -> CommandResponse:
+        """Bet that someone will say a secret word within 24 hours.
+
+        If you include the word and stake in your message, I will try to delete it to keep your word a secret.
+        Leave them out to enter them privately instead.
+        """
+        user, word, stake = user
+        if word is not None:
+            return await self._set_trap_publicly(ctx, user, word=word, stake=stake)
+
         view = UserView(ctx.author, timeout=120)
         view.add_item(ModalButton(lambda _: TrapModal(self, user), label='Pick a word', style=discord.ButtonStyle.primary))
         return f'{TRAP_EMOJI} Setting a word trap on **{user.name}**. Pick your secret word below.', view, REPLY
+
+    async def _set_trap_publicly(
+        self, ctx: Context, user: discord.Member, *, word: str, stake: str,
+    ) -> CommandResponse | None:
+        """Sets a trap from a message that contains the word. Everyone can see the response, so it can't have the word."""
+        deleted = True
+        try:
+            await ctx.message.delete()  # Before anything else, since the target could be reading it right now
+        except discord.NotFound:
+            pass
+        except discord.HTTPException:
+            deleted = False
+
+        try:
+            await self.start_trap(ctx.channel, ctx.author, user, word=word, stake=stake)
+        except BadArgument as exc:
+            # Errors are usually sent as a reply, which isn't possible if the message was deleted
+            ctx.command.reset_cooldown(ctx)
+            return f'{ctx.author.mention} {exc}', {'delete_after': 30}
+
+        lines = []
+        if (await ctx.fetch_guild_record()).word_trap_mode is WordTrapMode.surprise:
+            lines.append(f'{ctx.author.mention} Your trap is set!')
+        if not deleted:
+            lines.append(
+                '-# I don\'t have permission to delete your message, so everyone can see your word. '
+                'Next time, use `/trap set` or leave out the word.'
+            )
+        return '\n'.join(lines) or None
 
     @trap_set.define_app_command()
     @app_commands.describe(
