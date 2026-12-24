@@ -717,7 +717,7 @@ class Miscellaneous(Cog):
             Choice(name=cmd.qualified_name, value=cmd.qualified_name)
             for cmd in self.bot.walk_commands()
             if cmd.qualified_name.startswith(current) or cmd.name.startswith(current)
-        ]
+        ][:25]
 
     @Cog.listener()
     async def on_cooldown_reminder_timer_complete(self, timer: Timer) -> None:

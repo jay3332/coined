@@ -1134,7 +1134,7 @@ class Transactions(Cog):
         return [
             app_commands.Choice(name=item.name, value=item.key)
             for item in query_collection_many(Items, Item, current)
-        ]
+        ][:25]
 
     @command(aliases={'rep', 'fix', 'repairshop'}, hybrid=True)
     @simple_cooldown(3, 6)
@@ -1420,7 +1420,7 @@ class Transactions(Cog):
         return [
             app_commands.Choice(name=recipe.name, value=recipe.key)
             for recipe in query_collection_many(Recipes, Recipe, current)
-        ]
+        ][:25]
 
     PRESTIGE_WHAT_DO_I_LOSE = (
         '- Your wallet, bank, and bank space will be wiped.\n'

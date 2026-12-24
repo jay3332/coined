@@ -480,7 +480,7 @@ class PetsCog(Cog, name='Pets'):
         return [
             app_commands.Choice(name=pet.name, value=pet.key)
             for pet in query_collection_many(Pets, Pet, current)
-        ]
+        ][:25]
 
     @command('feed', alias='fe', hidden=True)
     async def _legacy_feed(self, ctx: Context, *, pet: query_pet = None) -> None:
