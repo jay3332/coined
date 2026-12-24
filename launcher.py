@@ -5,7 +5,8 @@ import asyncpg
 
 from app.core.bot import Bot
 from app.database.migrations import Migrator
-from config import DatabaseConfig
+from app.util.staging import use_staging_emojis
+from config import DatabaseConfig, beta
 
 
 async def run_migrations() -> None:
@@ -30,4 +31,6 @@ if __name__ == '__main__':
                 case _:
                     raise RuntimeError('Invalid command.')
         case _:
+            if beta:
+                use_staging_emojis()
             Bot().run()
