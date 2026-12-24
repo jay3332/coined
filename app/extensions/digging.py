@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Annotated, Any, Final, Literal, TYPE_CHECKING
+from typing import Annotated, Any, Awaitable, Callable, Final, Literal, TYPE_CHECKING
 
 import discord
 from discord import app_commands, ui
@@ -27,6 +27,7 @@ from app.database import DiggingBiome, DiggingDrillRecord, DiggingDrillState, Di
     UserRecord
 from app.util.common import (
     expansion_list,
+    get_by_key,
     humanize_duration,
     image_url_from_emoji,
     progress_bar,
@@ -98,7 +99,18 @@ class DiggingCog(Cog, name='Digging'):
             yield "You haven't unlocked that biome yet.", BAD_ARGUMENT
             return
 
-        state = biome_record.state or await biome_record.start()
+        state = biome_record.state
+        if state is None:
+            if price := biome_record.biome.entry_price:
+                await check_transaction_lock(ctx)
+                if record.wallet < price:
+                    yield (
+                        f'You need {Emojis.coin} **{price:,}** in your wallet to start digging in '
+                        f'**{biome_record.biome.display}**, but you only have {Emojis.coin} **{record.wallet:,}**.',
+                        BAD_ARGUMENT,
+                    )
+                    return
+            state = await biome_record.start()
         session = await state.session(ctx)
 
         yield await state.generate_image(), session, REPLY, NO_EXTRA
@@ -217,7 +229,7 @@ class EquipBackpack(ui.Button['BackpacksView']):
         record = container.record
 
         if self.backpack not in record.unlocked_backpacks:
-            await interaction.response.send_message(
+            return await interaction.response.send_message(
                 f'You do not own the **{self.backpack.name}** backpack.',
                 ephemeral=True,
             )
@@ -475,7 +487,11 @@ class BiomesListActionRow(ui.ActionRow['BiomesView']):
             self.add_item(StaticCommandButton(
                 command=self.parent.ctx.bot.get_command('dig start'),
                 command_args=(self.biome,),
-                label='View Current Session' if self.biome_record.state else 'Start Session',
+                label=(
+                    'View Current Session' if self.biome_record.state
+                    else f'Start Session ({price:,} coins)' if (price := self.biome.entry_price)
+                    else 'Start Session'
+                ),
                 style=discord.ButtonStyle.primary,
             ))
             return
@@ -665,7 +681,12 @@ class BiomesContainer(ui.Container['BiomesView']):
         layers = ' '.join(layer.dirt.emoji for layer in self.current_biome.layers)
         possible_items = set(item for layer in self.current_biome.layers for item in layer.items if item)
         items = ' '.join(item.emoji for item in possible_items)
-        self.add_item(ui.TextDisplay(f'- Layers: {layers}\n- Items: {items}'))
+        info = f'- Layers: {layers}\n- Items: {items}'
+        if price := self.current_biome.entry_price:
+            info += f'\n- Entry Price: {Emojis.coin} **{price:,}** per session'
+        if (multiplier := self.current_biome.ore_hp_multiplier) != 1:
+            info += f'\n- Ores have {Emojis.hp} **{multiplier:g}x** HP here'
+        self.add_item(ui.TextDisplay(info))
 
         self.add_item(ui.Separator(spacing=discord.SeparatorSpacing.large))
         if biome_record := self.biome_record:
@@ -1039,23 +1060,243 @@ class DrillActionRow(ui.ActionRow['DrillsView']):
         await self.parent.update()
         await interaction.response.edit_message(view=self.view)
 
-    @ui.button(label='Upgrade', style=discord.ButtonStyle.secondary)
+    @ui.button(label='Upgrade', style=discord.ButtonStyle.secondary, emoji='\u23eb')
     async def upgrade_drill(self, interaction: TypedInteraction, _button: ui.Button) -> Any:
-        ...
+        self.parent.upgrading = self.drill
+        self.parent.previewed_skin = self.drill.skin
+        await self.parent.update()
+        await interaction.response.edit_message(view=self.view)
+
+
+class DrillsPageRow(ui.ActionRow['DrillsView']):
+    def __init__(self, parent: DrillsContainer) -> None:
+        super().__init__()
+        self.parent: DrillsContainer = parent
+        self.previous_page.disabled = parent.page <= 0
+        self.next_page.disabled = parent.page >= parent.max_page
+
+    async def _turn(self, interaction: TypedInteraction, offset: int) -> None:
+        self.parent.page += offset
+        await self.parent.update()
+        await interaction.response.edit_message(view=self.view)
+
+    @ui.button(label='Previous', style=discord.ButtonStyle.secondary)
+    async def previous_page(self, interaction: TypedInteraction, _button: ui.Button) -> Any:
+        await self._turn(interaction, -1)
+
+    @ui.button(label='Next', style=discord.ButtonStyle.secondary)
+    async def next_page(self, interaction: TypedInteraction, _button: ui.Button) -> Any:
+        await self._turn(interaction, 1)
+
+
+class DrillStatUpgradeButton(ui.Button['DrillsView']):
+    """Buys one upgrade of a stat. `price` returns None when the stat is maxed out."""
+
+    def __init__(
+        self, parent: DrillsContainer, *, price: Callable[[], Price | None], upgrade: Callable[..., Awaitable[None]],
+    ) -> None:
+        super().__init__(style=discord.ButtonStyle.success)
+        self.parent: DrillsContainer = parent
+        self._price = price
+        self._upgrade = upgrade
+
+        if current := price():
+            self.label = f'Upgrade ({current.principal_label})'
+            self.emoji = current.principal_emoji
+            self.disabled = not current.check(parent.record)
+        else:
+            self.label = 'Maxed out!'
+            self.style = discord.ButtonStyle.secondary
+            self.disabled = True
+
+    async def callback(self, interaction: TypedInteraction) -> Any:
+        await check_transaction_lock(self.parent.ctx)
+        async with get_transaction_lock(self.parent.ctx, update_jump_url=True):
+            price = self._price()
+            if price is None or not price.check(self.parent.record):
+                await self.parent.update()
+                return await interaction.response.edit_message(view=self.parent.view)
+
+            async with self.parent.ctx.db.acquire() as conn, conn.transaction():
+                await price.charge(self.parent.record, connection=conn)
+                await self._upgrade(connection=conn)
+
+        await self.parent.update()
+        await interaction.response.edit_message(view=self.parent.view)
+
+
+class DrillSkinSelect(ui.Select['DrillsView']):
+    def __init__(self, parent: DrillsContainer) -> None:
+        drill = parent.upgrading
+        super().__init__(placeholder='Browse drill skins', options=[
+            discord.SelectOption(
+                label=skin.name,
+                value=skin.key,
+                emoji=skin.emoji,
+                description=(
+                    'Equipped' if skin is drill.skin
+                    else 'Unlocked' if drill.has_skin(skin)
+                    else f'{skin.price.principal_label} \u2022 Requires drill level {skin.drill_level_required}'
+                    if skin.drill_level_required else skin.price.principal_label
+                ),
+                default=skin is parent.previewed_skin,
+            )
+            for skin in DRILL_SKIN_ORDER
+        ])
+        self.parent: DrillsContainer = parent
+
+    async def callback(self, interaction: TypedInteraction) -> Any:
+        self.parent.previewed_skin = get_by_key(DrillSkins, self.values[0])
+        await self.parent.update()
+        await interaction.response.edit_message(view=self.parent.view)
+
+
+class DrillSkinButton(ui.Button['DrillsView']):
+    """Equips the previewed skin, buying it first if necessary."""
+
+    def __init__(self, parent: DrillsContainer) -> None:
+        super().__init__(style=discord.ButtonStyle.success)
+        self.parent: DrillsContainer = parent
+        self.drill: DiggingDrillRecord = parent.upgrading
+        self.skin: DrillSkin = parent.previewed_skin
+
+        if self.skin is self.drill.skin:
+            self.label = 'Equipped!'
+            self.style = discord.ButtonStyle.secondary
+            self.disabled = True
+        elif self.drill.has_skin(self.skin):
+            self.label = 'Equip'
+            self.style = discord.ButtonStyle.primary
+        elif self.drill.level < self.skin.drill_level_required:
+            self.label = f'Drill level {self.skin.drill_level_required} required'
+            self.style = discord.ButtonStyle.secondary
+            self.disabled = True
+        else:
+            self.label = f'Buy ({self.skin.price.principal_label})'
+            self.emoji = self.skin.price.principal_emoji
+            self.disabled = not self.skin.price.check(parent.record)
+
+    async def callback(self, interaction: TypedInteraction) -> Any:
+        if self.drill.has_skin(self.skin):
+            await self.drill.equip_skin(self.skin)
+            await self.parent.update()
+            return await interaction.response.edit_message(view=self.parent.view)
+
+        ctx, record, price = self.parent.ctx, self.parent.record, self.skin.price
+        await check_transaction_lock(ctx)
+        async with get_transaction_lock(ctx, update_jump_url=True):
+            original_id = interaction.message.id
+            confirmed = await ctx.confirm(
+                f'Are you sure you want to buy the {self.skin.emoji} **{self.skin.name}** skin for '
+                f'{price.principal_chunk}?\n-# This only unlocks it for the drill you are upgrading.',
+                interaction=interaction,
+                replace_interaction='next_interaction',
+                ephemeral=True,
+                edit=False,
+            )
+            next_interaction = getattr(ctx, 'next_interaction', None)
+            if next_interaction is None:  # Timed out
+                return
+            if not confirmed:
+                return await next_interaction.response.edit_message(content='Cancelled.', view=None)
+            if not price.check(record):
+                return await next_interaction.response.edit_message(
+                    content=f'You need {price.principal_chunk} to buy this skin.', view=None,
+                )
+
+            async with ctx.db.acquire() as conn, conn.transaction():
+                await price.charge(record, connection=conn)
+                await self.drill.equip_skin(self.skin, connection=conn)
+
+        await self.parent.update()
+        await next_interaction.response.edit_message(
+            content=f'Bought and equipped {self.skin.emoji} **{self.skin.name}** for {price.principal_chunk}.', view=None,
+        )
+        await interaction.followup.edit_message(original_id, view=self.parent.view)
+
+
+class DrillUpgradeBackRow(ui.ActionRow['DrillsView']):
+    def __init__(self, parent: DrillsContainer) -> None:
+        super().__init__()
+        self.parent: DrillsContainer = parent
+
+    @ui.button(label='Back to Drills', style=discord.ButtonStyle.secondary)
+    async def back(self, interaction: TypedInteraction, _button: ui.Button) -> Any:
+        self.parent.upgrading = None
+        await self.parent.update()
+        await interaction.response.edit_message(view=self.view)
 
 
 class DrillsContainer(ui.Container['DrillsView']):
+    PER_PAGE: Final[int] = 3  # Views are limited to 40 components, including nested ones
+
     def __init__(self, ctx: Context) -> None:
         super().__init__()
         self.ctx: Context = ctx
         self.record: UserRecord = ctx.author_record
         self.digging: DiggingManager = self.record.digging_manager
         self.drills: DiggingDrillsManager = self.digging.drills
+        self.page: int = 0
+        self.upgrading: DiggingDrillRecord | None = None
+        self.previewed_skin: DrillSkin = DrillSkins.standard
+
+    @property
+    def max_page(self) -> int:
+        return max(0, len(self.drills.cached) - 1) // self.PER_PAGE
+
+    def _update_upgrades(self, drill: DiggingDrillRecord) -> None:
+        level, xp, required = drill.level_data
+        self.add_item(ui.Section(
+            f'## Upgrade {drill.skin.name}\n-# Level {level} ({xp:,}/{required:,} XP)',
+            f'You have {Emojis.orb} **{self.record.orbs:,}** and {Emojis.coin} **{self.record.wallet:,}**',
+            accessory=ui.Thumbnail(image_url_from_emoji(drill.skin.emoji)),
+        ))
+        self.add_item(ui.Separator(spacing=discord.SeparatorSpacing.large))
+
+        multiplier = drill.skin.hp_multiplier
+        self.add_item(ui.Section(
+            f'### {Emojis.hp} Power\n**{drill.hp_per_minute:,.1f} HP** per minute\n'
+            f'-# +{drill.HP_UPGRADE_STEP * multiplier:g} HP per upgrade \u2022 '
+            f'{drill.hp_upgrades}/{drill.MAX_UPGRADES} upgrades',
+            accessory=DrillStatUpgradeButton(self, price=lambda: drill.hp_upgrade_price, upgrade=drill.upgrade_hp),
+        ))
+        multiplier = drill.skin.battery_capacity_multiplier
+        self.add_item(ui.Section(
+            f'### {Emojis.Battery.full} Battery\n**{round(drill.battery_capacity):,} minutes** of drilling\n'
+            f'-# +{drill.BATTERY_UPGRADE_STEP * multiplier:g} minutes per upgrade \u2022 '
+            f'{drill.battery_upgrades}/{drill.MAX_UPGRADES} upgrades',
+            accessory=DrillStatUpgradeButton(
+                self, price=lambda: drill.battery_upgrade_price, upgrade=drill.upgrade_battery,
+            ),
+        ))
+        drills = self.drills
+        self.add_item(ui.Section(
+            f'### {Emojis.bolt} Charging (all drills)\n'
+            f'**{drills.recharge_efficiency * 60:g} minutes** of drilling per hour of charging\n'
+            f'-# +{drills.RECHARGE_EFFICIENCY_STEP * 60:g} minutes per upgrade \u2022 Shared between charging drills',
+            accessory=DrillStatUpgradeButton(
+                self, price=lambda: drills.recharge_upgrade_price, upgrade=drills.upgrade_recharge_efficiency,
+            ),
+        ))
+        self.add_item(ui.Separator(spacing=discord.SeparatorSpacing.large))
+
+        skin = self.previewed_skin
+        self.add_item(ui.Section(
+            f'### {skin.emoji} {skin.name}\n{skin.description}\n'
+            f'-# {skin.hp_multiplier:g}x power \u2022 {skin.battery_capacity_multiplier:g}x battery',
+            accessory=DrillSkinButton(self),
+        ))
+        self.add_item(ui.ActionRow().add_item(DrillSkinSelect(self)))
+        self.add_item(DrillUpgradeBackRow(self))
 
     async def update(self) -> None:
         await self.drills.refresh_drill_states()
 
         self.clear_items()
+        if self.upgrading is not None:
+            return self._update_upgrades(self.upgrading)
+
+        self.page = min(self.page, self.max_page)
         self.add_item(ui.Section(
             f'## {self.ctx.author}\'s Drills',
             '-# Drills will automatically dig for you in the background, even while you are away.',
@@ -1073,7 +1314,8 @@ class DrillsContainer(ui.Container['DrillsView']):
                 f'-# {Emojis.Expansion.standalone} Charging efficiency: {efficiency}'
             ))
 
-        for i, record in enumerate(self.drills.cached.values()):
+        start = self.page * self.PER_PAGE
+        for i, record in enumerate(list(self.drills.cached.values())[start:start + self.PER_PAGE]):
             if i != 0 or count:
                 self.add_item(ui.Separator(visible=False))
 
@@ -1113,12 +1355,13 @@ class DrillsContainer(ui.Container['DrillsView']):
             self.add_item(ui.Section(
                 f'### {record.skin.name}\n-# Level {level} ({xp:,}/{required:,} XP)\n'
                 f'-# {round(record.hp_per_minute):,} HP per minute  \u2022  {round(record.battery_capacity)} minutes of battery capacity\n',
-                status,
-                battery_text,
+                f'{status}\n{battery_text}',
                 accessory=ui.Thumbnail(image_url_from_emoji(record.skin.emoji)),
             ))
             self.add_item(DrillActionRow(self, record))
 
+        if self.max_page:
+            self.add_item(DrillsPageRow(self))
         if self.drills.cached:
             self.add_item(ui.Separator(spacing=discord.SeparatorSpacing.large))
 

@@ -14,11 +14,17 @@ The button to dig or mine is located in the third section.
 
 ## As you progress...
 
-- **You can upgrade your backpack.** Use the {{/backpacks}} command to view and manage your backpacks. \
+- **You can upgrade your backpack.** Use the {{/dig backpacks}} command to view and manage your backpacks. \
 You can upgrade to better backpacks with greater capacities!
 - **Craft and discover better tools.** The {{/craft}} command can be used to craft a variety of items in Coined, \
 including stronger shovels and pickaxes that deal more HP to blocks! See *Crafting Items* for more information on \
 crafting in general.
-- **Buy and utilize power-ups.** We went over the <:railgun:1376071981719359518> **Railgun** on the previous slide.
+- **Explore other biomes.** Use {{/dig biomes}} to unlock new biomes. They have better items, but tougher dirt and ores, \
+and may charge an entry price every session.
+- **Get a railgun.** The <:railgun:1376071981719359518> **Railgun** blasts through the dirt below you. Unlock it with \
+{{/dig railgun}}, then use orbs to upgrade its power and cooldown.
+- **Buy drills.** <:drill:1386594758520082432> **Drills** dig for you, even while you are away! Buy one with {{/dig drills}}, \
+then place it during a digging session. Their batteries must be recharged, and surfacing recharges them automatically. \
+Use orbs to upgrade their power, battery, and skins.
 - **Equip pets and use their abilities.** Some pets give passive and/or active boosts when digging. See *Pets* for \
 more information on pets in general.

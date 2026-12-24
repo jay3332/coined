@@ -144,7 +144,7 @@ class BaseCurve:
         return level, exp, requirement
 
     def compute_level(self, exp: int) -> tuple[int, int, int]:
-        # Note: computing with a binary search assumes curve is ALWAYS increasingpublic
+        # Note: computing with a binary search assumes curve is ALWAYS increasing
         if exp < self._total_exp_linear_threshold:
             return self._compute_level_linear(exp)
         if exp > self._sums[-1]:

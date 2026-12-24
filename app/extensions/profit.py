@@ -423,12 +423,12 @@ class Profit(Cog):
             if random.random() < item_chance:
                 item = random.choices(list(self.BEG_ITEMS), list(self.BEG_ITEMS.values()))[0]
 
-                message += message.append(item.get_sentence_chunk(1))
+                message.append(item.get_sentence_chunk(1))
                 await record.inventory_manager.add_item(item, 1, connection=conn)
 
             if random.random() < 0.1:
                 orbs = random.randint(1, 2)
-                await record.add(orbs=orbs)
+                await record.add(orbs=orbs, connection=conn)
                 message.append(f'{Emojis.orb} an **orb**' if orbs == 1 else f'{Emojis.orb} **{orbs} orbs**')
 
             message = humanize_list(message)

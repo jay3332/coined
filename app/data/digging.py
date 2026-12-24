@@ -71,7 +71,8 @@ class Biome(NamedTuple):
     entry_price: int  # Price to enter the biome to dig, charged every time!
     layers: list[Layer]
     ore_hp_multiplier: float = 1.0
-    
+    orb_multiplier: float = 1.0  # Affects both the chance and the quantity of orbs
+
     def __repr__(self) -> str:
         return f'<Biome key={self.key!r} name={self.name!r}>'
 
@@ -425,6 +426,7 @@ class Biomes:
             ),
         ],
         ore_hp_multiplier=3,
+        orb_multiplier=1.5,
     )
 
 

@@ -41,14 +41,3 @@ ALTER TABLE users
 
 ALTER TABLE users
     RENAME COLUMN railgun_cooldown_expires_at TO dig_railgun_cooldown_expires_at;
-
-/* -- UPDATE QUERY --
-
-UPDATE users SET orbs = 50 WHERE orbs = 0;
-
-WITH has_railgun (id) AS (
-   SELECT user_id id FROM items WHERE item = 'railgun' AND count > 0
-)
-UPDATE users SET dig_railgun_power = 30 WHERE user_id IN (SELECT id FROM has_railgun);
-
-*/

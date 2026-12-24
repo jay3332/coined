@@ -10,7 +10,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from enum import IntEnum
 from string import ascii_letters
-from typing import Any, Awaitable, Callable, Generator, Iterable, Literal, NamedTuple, Protocol, overload, TYPE_CHECKING
+from typing import Any, Awaitable, Callable, ClassVar, Generator, Iterable, Literal, NamedTuple, Protocol, overload, TYPE_CHECKING
 
 import asyncpg
 import discord.utils
@@ -1758,10 +1758,11 @@ class DiggingDrillRecord:
     state: DiggingDrillState
     state_changed_at: datetime.datetime
     last_updated_hp_dealt_since_state_changed: int
-    last_updated_battery_remaining: int  # minutes
+    last_updated_battery_remaining: float  # minutes
     last_updated_at: datetime.datetime
     extra_hp_per_minute: int
     extra_battery_capacity: int  # minutes
+    unlocked_skins: list[str]
 
     @classmethod
     def from_record(cls, manager: DiggingDrillsManager, record: asyncpg.Record) -> Self:
@@ -1778,6 +1779,7 @@ class DiggingDrillRecord:
             last_updated_at=record['last_updated_at'],
             extra_hp_per_minute=record['extra_hp_per_minute'],
             extra_battery_capacity=record['extra_battery_capacity'],
+            unlocked_skins=record['unlocked_skins'],
         )
 
     @property
@@ -1824,7 +1826,7 @@ class DiggingDrillRecord:
         base = pick(
             record, 'state_changed_at', 'last_updated_hp_dealt_since_state_changed',
             'last_updated_battery_remaining', 'last_updated_at',
-            'extra_hp_per_minute', 'extra_battery_capacity', exp='total_exp',
+            'extra_hp_per_minute', 'extra_battery_capacity', 'unlocked_skins', exp='total_exp',
         )
         base['skin'] = get_by_key(DrillSkins, record['skin'])
         base['biome'] = get_by_key(Biomes, record['biome']) if record['biome'] else None
@@ -1857,51 +1859,92 @@ class DiggingDrillRecord:
         if state is self.state:
             return
 
-        now = discord.utils.utcnow()
-        if self.state.is_recharging:
-            minutes_of_recharge = (now - self.last_updated_at).total_seconds() / 60
-            await self.add_exp(minutes_of_recharge // 2)
+        await self.settle(connection=connection)
+        if state.is_recharging:
+            await self.manager.settle_charging(connection=connection)  # The others are about to charge slower
 
-        # remove drill from biome state if it is active
-        elif self.state.is_drilling and self.current_biome and self.current_biome.state:
-            await self.current_biome.state.apply_drills(connection)
-            drills = self.current_biome.state.drills
-            for i, manifest in enumerate(drills):
-                if manifest.drill.drill_id == self.drill_id:
-                    drills.pop(i)
+        previous_biome = self.current_biome
+        if previous_biome and previous_biome.state:
+            previous_biome.state.drills = [m for m in previous_biome.state.drills if m.drill is not self]
 
         await self.update(
             biome=self.biome if state is DiggingDrillState.drilling else None,
             state=state,
-            state_changed_at=now,
+            state_changed_at=(now := discord.utils.utcnow()),
             last_updated_hp_dealt_since_state_changed=0,
             last_updated_battery_remaining=self.battery_minutes_remaining,
             last_updated_at=now,
             connection=connection,
         )
+        if previous_biome:
+            await previous_biome.save(connection=connection)
+
+    async def settle(self, *, connection: asyncpg.Connection | None = None) -> None:
+        """Locks in everything this drill has earned so far. This must be called before changing any of its stats."""
+        if self.state.is_recharging:
+            await self.manager.settle_charging(connection=connection)
+        elif self.state.is_drilling and self.current_biome and self.current_biome.state:
+            await self.current_biome.state.apply_drills(connection)
+            await self.current_biome.save(connection=connection)
+
+    def is_drilling_in(self, biome: Biome) -> bool:
+        return self.state is DiggingDrillState.drilling and self.biome == biome
+
+    async def recharge(self, *, connection: asyncpg.Connection | None = None) -> None:
+        await self.set_state(DiggingDrillState.recharging, connection=connection)
 
     async def set_idle(self, *, connection: asyncpg.Connection | None = None) -> None:
         await self.set_state(DiggingDrillState.idle, connection=connection)
 
-    async def update_active_state(self, *, connection: asyncpg.Connection | None = None) -> None:
-        await self.update(
-            last_updated_hp_dealt_since_state_changed=self.hp_dealt_since_state_changed,
-            last_updated_battery_remaining=self.battery_minutes_remaining,
-            last_updated_at=discord.utils.utcnow(),
-            connection=connection,
+    async def save_progress(self, *, connection: asyncpg.Connection | None = None) -> None:
+        # Unlike update(), this doesn't read the row back, as progress could have been made in the meantime
+        await (connection or self.record.db).execute(
+            """
+            UPDATE dig_drills SET
+                exp = $2,
+                last_updated_hp_dealt_since_state_changed = $3,
+                last_updated_battery_remaining = $4,
+                last_updated_at = $5
+            WHERE drill_id = $1
+            """,
+            self.drill_id,
+            self.total_exp,
+            self.last_updated_hp_dealt_since_state_changed,
+            self.last_updated_battery_remaining,
+            self.last_updated_at,
         )
+
+    @property
+    def _undealt_minutes(self) -> float:
+        if self.state is not DiggingDrillState.drilling:
+            return 0.0
+        elapsed = (discord.utils.utcnow() - self.last_updated_at).total_seconds() / 60
+        return max(0.0, min(elapsed, self.last_updated_battery_remaining))
 
     @property
     def missed_hp(self) -> int:
         """Returns the amount of HP that has been missed since the last update."""
+        return int(self.hp_per_minute * self._undealt_minutes)
+
+    def take_missed_hp(self) -> int:
+        """Returns the HP missed since the last update and marks it as dealt.
+
+        This is synchronous so that the same HP can never be dealt twice. Call `save_progress` afterwards.
+        """
         if self.state is not DiggingDrillState.drilling:
             return 0
 
-        elapsed_minutes = min(
-            (discord.utils.utcnow() - self.last_updated_at).total_seconds() / 60,
-            self.last_updated_battery_remaining,
-        )
-        return max(0, round(self.hp_per_minute * elapsed_minutes))
+        minutes, hp = self._undealt_minutes, self.missed_hp
+        if minutes >= self.last_updated_battery_remaining:
+            self.last_updated_battery_remaining = 0.0
+            self.last_updated_at = discord.utils.utcnow()
+        else:
+            minutes = hp / self.hp_per_minute  # The leftover fraction of 1 HP is carried over
+            self.last_updated_battery_remaining -= minutes
+            self.last_updated_at += datetime.timedelta(minutes=minutes)
+
+        self.last_updated_hp_dealt_since_state_changed += hp
+        return hp
 
     @property
     def battery_minutes_remaining(self) -> float:
@@ -1943,10 +1986,54 @@ class DiggingDrillRecord:
             return self.last_updated_hp_dealt_since_state_changed + self.missed_hp
         return 0
 
-    async def add_exp(self, exp: int, *, connection: asyncpg.Connection | None = None) -> None:
-        """Adds experience to the drill."""
-        self.total_exp += exp
-        await self.update(exp=self.total_exp + exp, connection=connection)
+    # Upgrades
+
+    HP_UPGRADE_STEP: ClassVar[int] = 2  # HP per minute
+    BATTERY_UPGRADE_STEP: ClassVar[int] = 10  # minutes
+    MAX_UPGRADES: ClassVar[int] = 25  # per stat
+
+    @staticmethod
+    def _upgrade_price(count: int) -> Price:
+        return Price(orbs=5 + 3 * count)
+
+    @property
+    def hp_upgrades(self) -> int:
+        return self.extra_hp_per_minute // self.HP_UPGRADE_STEP
+
+    @property
+    def battery_upgrades(self) -> int:
+        return self.extra_battery_capacity // self.BATTERY_UPGRADE_STEP
+
+    @property
+    def hp_upgrade_price(self) -> Price | None:
+        """The price of the next upgrade, or None if this is maxed out."""
+        return self._upgrade_price(self.hp_upgrades) if self.hp_upgrades < self.MAX_UPGRADES else None
+
+    @property
+    def battery_upgrade_price(self) -> Price | None:
+        """The price of the next upgrade, or None if this is maxed out."""
+        return self._upgrade_price(self.battery_upgrades) if self.battery_upgrades < self.MAX_UPGRADES else None
+
+    async def upgrade_hp(self, *, connection: asyncpg.Connection | None = None) -> None:
+        await self.settle(connection=connection)
+        await self.update(extra_hp_per_minute=self.extra_hp_per_minute + self.HP_UPGRADE_STEP, connection=connection)
+
+    async def upgrade_battery(self, *, connection: asyncpg.Connection | None = None) -> None:
+        await self.settle(connection=connection)
+        await self.update(
+            extra_battery_capacity=self.extra_battery_capacity + self.BATTERY_UPGRADE_STEP, connection=connection,
+        )
+
+    def has_skin(self, skin: DrillSkin) -> bool:
+        return skin is DrillSkins.standard or skin.key in self.unlocked_skins
+
+    async def equip_skin(self, skin: DrillSkin, *, connection: asyncpg.Connection | None = None) -> None:
+        """Equips a skin, unlocking it for this drill if necessary."""
+        await self.settle(connection=connection)
+        unlocked = self.unlocked_skins if self.has_skin(skin) else [*self.unlocked_skins, skin.key]
+        await self.update(skin=skin, unlocked_skins=unlocked, connection=connection)
+        if self.last_updated_battery_remaining > self.battery_capacity:
+            await self.update(last_updated_battery_remaining=self.battery_capacity, connection=connection)
 
 
 class DiggingDrillsManager:
@@ -1977,6 +2064,38 @@ class DiggingDrillsManager:
     def recharge_efficiency_per_drill(self) -> float:
         return self.recharge_efficiency / max(1, self.recharging_count)
 
+    MAX_RECHARGE_EFFICIENCY = 1.0
+    RECHARGE_EFFICIENCY_STEP = 0.05
+
+    @property
+    def recharge_upgrade_price(self) -> Price | None:
+        """The price to upgrade the recharge efficiency, or None if this is maxed out."""
+        if self.recharge_efficiency >= self.MAX_RECHARGE_EFFICIENCY - 0.001:
+            return None
+        return Price(orbs=25 + 15 * round((self.recharge_efficiency - 0.25) / self.RECHARGE_EFFICIENCY_STEP))
+
+    async def upgrade_recharge_efficiency(self, *, connection: asyncpg.Connection | None = None) -> None:
+        await self.settle_charging(connection=connection)
+        await self.record.add(drill_recharge_efficiency=self.RECHARGE_EFFICIENCY_STEP, connection=connection)
+
+    async def settle_charging(self, *, connection: asyncpg.Connection | None = None) -> None:
+        """Locks in the battery and XP gained by every charging drill.
+
+        The charging rate is shared between them, so this must be called before anything affects that rate.
+        """
+        now = discord.utils.utcnow()
+        drills = self.recharging_drills
+        for drill in drills:
+            battery = drill.battery_minutes_remaining
+            # Drills gain 1 XP for every 2 minutes spent charging
+            minutes = (battery - drill.last_updated_battery_remaining) / self.recharge_efficiency_per_drill
+            drill.total_exp += max(0, int(minutes / 2))
+            drill.last_updated_battery_remaining = battery
+            drill.last_updated_at = now
+
+        for drill in drills:
+            await drill.save_progress(connection=connection)
+
     @property
     def max_drills(self) -> int:
         return 2 + self.record.prestige
@@ -1996,10 +2115,7 @@ class DiggingDrillsManager:
             if drill.battery_expires_at is None or drill.battery_expires_at > discord.utils.utcnow():
                 continue
 
-            if drill.state is DiggingDrillState.recharging:
-                await drill.set_state(DiggingDrillState.idle)
-            elif drill.state is DiggingDrillState.drilling:
-                await drill.set_state(DiggingDrillState.recharging)
+            await drill.set_idle()
 
     async def add_drill(self) -> DiggingDrillRecord:
         await self.record.db.wait()
@@ -2027,6 +2143,8 @@ class DiggingBiome:
     last_session_update: datetime.datetime
     _raw_state: RawDiggingState | None
     _state: DiggingState | None = None
+
+    LOSSY_THRESHOLD: ClassVar[int] = 150  # Sessions with more rows than this are saved without out-of-view rows
 
     @property
     def state(self) -> DiggingState | None:
@@ -2090,14 +2208,19 @@ class DiggingBiome:
         self.__dict__.update(base)
 
     async def start(self) -> DiggingState:
-        """Starts a new digging session and returns the respective state."""
-        state = DiggingState(self.manager._record, biome=self.biome)
+        """Charges the biome's entry price, then starts a new digging session and returns the respective state."""
+        record = self.manager._record
+        state = DiggingState(record, biome=self.biome)
         await state.prepare()
-        await self.update(
-            last_session_start=discord.utils.utcnow(),
-            last_session_update=discord.utils.utcnow(),
-            last_session_state=state.serialize().to_bytes(),
-        )
+        async with record.db.acquire() as conn, conn.transaction():
+            if self.biome.entry_price:
+                await record.add(wallet=-self.biome.entry_price, connection=conn)
+            await self.update(
+                last_session_start=discord.utils.utcnow(),
+                last_session_update=discord.utils.utcnow(),
+                last_session_state=state.serialize().to_bytes(),
+                connection=conn,
+            )
         self._state = state
         return state
 
@@ -2105,19 +2228,19 @@ class DiggingBiome:
         if not self.state:
             return
 
+        # Copied first, as self.state could change during the update
+        raw = self.state.serialize(lossy_grid=len(self.state.grid) > self.LOSSY_THRESHOLD).to_bytes()
         await self.update(
             last_session_update=discord.utils.utcnow(),
-            last_session_state=self.state.serialize().to_bytes(),  # TODO: lossy grid if scale
+            last_session_state=raw,
             connection=connection,
         )
+        await self.manager.save_stamina(connection=connection)
 
     async def finish_session(self, *, connection: asyncpg.Connection | None = None) -> None:
         """Finishes the current digging session."""
         if not self.state:
             return
-
-        for manifest in self.state.drills:
-            await manifest.drill.set_state(DiggingDrillState.recharging, connection=connection)
 
         deepest_dig = max(self.deepest_dig, self.state.depth)
         await self.update(
@@ -2127,6 +2250,7 @@ class DiggingBiome:
             last_session_update=discord.utils.utcnow(),
             last_session_state=None,
         )
+        await self.manager.save_stamina(connection=connection)
 
 
 class DiggingManager:
@@ -2136,7 +2260,55 @@ class DiggingManager:
         self._record = record
         self.drills: DiggingDrillsManager = DiggingDrillsManager(self)
         self.biomes: dict[Biome, DiggingBiome] = {}
+        self._stamina: float | None = record.data.get('dig_stamina')  # None = full
+        self._stamina_updated_at: datetime.datetime | None = record.data.get('dig_stamina_updated_at')
         self._task = asyncio.create_task(self.fetch())
+
+    # Stamina is shared between all biomes. This takes as long to refill as the cooldown of /dig used to be.
+    STAMINA_REFILL_TIME = datetime.timedelta(minutes=4)
+
+    @property
+    def max_stamina(self) -> int:
+        base = 100 + 20 * self._record.prestige
+        pets = self._record.pet_manager
+        if armadillo := pets.get_active_pet(Pets.armadillo):
+            base += armadillo.level + 1
+        if tiger := pets.get_active_pet(Pets.tiger):
+            base += tiger.level * 2 + 2
+        return base
+
+    @property
+    def _exact_stamina(self) -> float:
+        maximum = self.max_stamina
+        if self._stamina is None or self._stamina_updated_at is None:
+            return maximum
+        elapsed = discord.utils.utcnow() - self._stamina_updated_at
+        return min(maximum, self._stamina + maximum * (elapsed / self.STAMINA_REFILL_TIME))
+
+    @property
+    def stamina(self) -> int:
+        return int(self._exact_stamina)
+
+    @property
+    def stamina_full_at(self) -> datetime.datetime:
+        missing = 1 - self._exact_stamina / self.max_stamina
+        return discord.utils.utcnow() + self.STAMINA_REFILL_TIME * missing
+
+    def use_stamina(self, amount: int = 1) -> None:
+        """Uses stamina without saving it, which is done along with the digging session."""
+        self._stamina = max(0.0, self._exact_stamina - amount)
+        self._stamina_updated_at = discord.utils.utcnow()
+
+    async def save_stamina(self, *, connection: asyncpg.Connection | None = None) -> None:
+        if self._stamina is not None:
+            await self._record.update(
+                dig_stamina=self._stamina, dig_stamina_updated_at=self._stamina_updated_at, connection=connection,
+            )
+
+    @property
+    def dynamite_power(self) -> int:
+        """Returns the HP dealt by dynamite to directly neighboring cells"""
+        return round((10 + 0.25 * self._record.level) * (1 + 0.5 * self._record.prestige))
 
     @property
     def railgun_power_orbs(self) -> int | None:

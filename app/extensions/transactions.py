@@ -1463,7 +1463,7 @@ class PrestigeView(UserView):
             f'- {self.next_prestige * 25}% XP multiplier,\n'
             f'- {self.next_prestige * 25}% coin multiplier,\n'
             f'- {self.next_prestige * 20}% extra space from banknotes,\n'
-            f'- 2 extra drill slots for digging,\n'
+            f'- 1 extra drill slot for digging,\n'
             f'- 20 more {Emojis.bolt} stamina when digging and diving, and\n'
             f'- {self.emoji} **Prestige {self.next_prestige}** badge'
         )

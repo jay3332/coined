@@ -6,7 +6,8 @@ from asyncio import gather, sleep
 from base64 import b64decode, b64encode, urlsafe_b64encode
 from collections import defaultdict
 from enum import Enum
-from math import ceil
+from itertools import product
+from math import ceil, hypot
 from io import BytesIO
 from typing import ClassVar, Literal, NamedTuple, TypeAlias, Self, TYPE_CHECKING
 
@@ -142,13 +143,14 @@ class OrbsCell(Cell):
 
 
 class ItemCell(Cell):
-    def __init__(self, item: Item, hp: float = MISSING) -> None:
+    def __init__(self, item: Item, hp: float = MISSING, *, biome: Biome) -> None:
         self.item: Item = item
-        self._hp: float = hp if hp is not MISSING else item.hp
+        self.max_hp: float = item.hp * (biome.ore_hp_multiplier if item.type is ItemType.ore else 1)
+        self._hp: float = hp if hp is not MISSING else self.max_hp
 
     @property
     def is_untouched_dirt(self) -> bool:
-        return self.item.type is ItemType.dirt and self.hp >= self.item.hp
+        return self.item.type is ItemType.dirt and self.hp >= self.max_hp
 
     @property
     def is_vacant(self) -> bool:
@@ -172,7 +174,7 @@ class ItemCell(Cell):
     def to_bytes(self) -> bytes:
         hp_bytes = max(0, round(self.hp * 10)).to_bytes(2, "big")
         if self.item.type is ItemType.dirt:
-            if self.hp >= self.item.hp:
+            if self.hp >= self.max_hp:
                 return _GridParser.OP_DIRT.to_bytes()
             return _GridParser.OP_DIRT_HP.to_bytes() + hp_bytes
 
@@ -182,7 +184,7 @@ class ItemCell(Cell):
 
         key_bytes = key.encode('ascii')
         length_bytes = len(key).to_bytes()
-        if self.hp >= self.item.hp:
+        if self.hp >= self.max_hp:
             return _GridParser.OP_ITEM.to_bytes() + length_bytes + key_bytes
         return _GridParser.OP_ITEM_HP.to_bytes() + length_bytes + key_bytes + hp_bytes
 
@@ -202,7 +204,7 @@ class _GridParser:
     OP_DIRT_FULL_ROW_MINUS_EMPTY_AND_CELL = 0x13  # \x13 ++ (index of empty cell as u8) + (index of cell as u8) ++ (cell)
     # \x14 ++ (index of empty cell as u8) ++ (index of first cell as u8) ++ (index of second cell as u8) ++ (first cell) ++ (second cell)
     OP_DIRT_FULL_ROW_MINUS_EMPTY_AND_TWO_CELLS = 0x14
-    OP_LOSSY_ROWS = 0x20  # \x20 ++ (nrows as u8)
+    OP_LOSSY_ROWS = 0x20  # \x20 ++ (nrows as u8), where these rows were discarded and are not in the data
 
     def __init__(self, biome: Biome, raw: bytes, width: int) -> None:
         self.biome: Biome = biome
@@ -257,22 +259,22 @@ class _GridParser:
             case self.OP_EMPTY:
                 return EmptyCell()
             case self.OP_DIRT:
-                return ItemCell(dirt)
+                return ItemCell(dirt, biome=self.biome)
             case self.OP_DIRT_HP:
-                return ItemCell(dirt, self.consume_hp())
+                return ItemCell(dirt, self.consume_hp(), biome=self.biome)
             case self.OP_COINS:
                 return CoinsCell(self.consume_u24())
             case self.OP_ORBS:
                 return OrbsCell(self.consume_byte())
             case self.OP_ITEM:
-                return ItemCell(self.consume_item())
+                return ItemCell(self.consume_item(), biome=self.biome)
             case self.OP_ITEM_HP:
-                return ItemCell(self.consume_item(), self.consume_hp())
+                return ItemCell(self.consume_item(), self.consume_hp(), biome=self.biome)
             case _:
                 raise ValueError(f'Unknown cell opcode: {op}')
 
     def _parse_row_op(self, op: int, dirt: Item) -> list[Cell]:
-        row = [ItemCell(dirt) for _ in range(self.width)]
+        row = [ItemCell(dirt, biome=self.biome) for _ in range(self.width)]
         match op:
             case self.OP_DIRT_FULL_ROW:
                 pass
@@ -317,7 +319,8 @@ class _GridParser:
             if op == self.OP_LOSSY_ROWS:
                 self.consume_byte()  # consume the opcode
                 for _ in range(self.consume_byte()):
-                    grid.append(self.parse_row(self.biome.get_layer(len(grid)).dirt))
+                    dirt = self.biome.get_layer(len(grid)).dirt
+                    grid.append([ItemCell(dirt, biome=self.biome) for _ in range(self.width)])
                 continue
 
             dirt = self.biome.get_layer(len(grid)).dirt
@@ -380,13 +383,23 @@ class TargetActionRow(ui.ActionRow['DiggingSession']):
         state = self.view.state
         cell = state.target_cell
 
+        if state.stamina <= 0:
+            return await itx.response.send_message(
+                f'{Emojis.bolt} You are too tired to dig! Your stamina refills over time, and will be full '
+                f'{format_dt(state.digging.stamina_full_at, "R")}.',
+                ephemeral=True,
+            )
+        if not state.can_carry(cell):  # drills could have filled the backpack since the last update
+            self.view.container.update()
+            return await itx.response.edit_message(view=self.view, attachments=[await self.view.generate_image()])
+
         tool = state.pickaxe if isinstance(cell, ItemCell) and cell.item.type is ItemType.ore else state.shovel
         hp_dealt = min(
             (tool.metadata.strength if tool else 1) * state.hp_multiplier,
             cell.hp,
         )
         cell.hp -= hp_dealt
-        state.stamina -= 1
+        state.use_stamina()
 
         future = None
         if quest := state.quests.get_active_quest(QuestTemplates.dig_hp):
@@ -562,8 +575,8 @@ class DiggingContainer(ui.Container['DiggingSession']):
             if isinstance(cell, ItemCell):
                 content = cell.item.get_display_name(bold=True)
             if cell.hp > 0:
-                pbar = progress_bar(cell.hp / cell.item.hp, length=6)
-                content += f' \u2002 {Emojis.hp} {formatted_hp}/{cell.item.hp:,} {pbar}'
+                pbar = progress_bar(cell.hp / cell.max_hp, length=6)
+                content += f' \u2002 {Emojis.hp} {formatted_hp}/{cell.max_hp:,g} {pbar}'
             if content:
                 self._target_info.add_item(content)
         else:
@@ -572,7 +585,7 @@ class DiggingContainer(ui.Container['DiggingSession']):
             if cell.hp > 0:
                 s = 's' if cell.item.volume > 1 else ''
                 self._target_info.add_item(
-                    f'{Emojis.hp} {progress_bar(cell.hp / cell.item.hp)} {formatted_hp}/{cell.item.hp:,}\n'
+                    f'{Emojis.hp} {progress_bar(cell.hp / cell.max_hp)} {formatted_hp}/{cell.max_hp:,g}\n'
                     f'-# Occupies {cell.item.volume:,} storage unit{s}'
                 )
 
@@ -596,16 +609,15 @@ class DiggingContainer(ui.Container['DiggingSession']):
 
         btn.disabled = False
         if self.state.stamina <= 0:
-            btn.label = 'You are too tired to dig!'
-            btn.disabled = True
-            btn.emoji = None
+            btn.label = 'You are too tired to dig!'  # Kept enabled, since stamina refills over time
+            btn.emoji = Emojis.bolt
         elif isinstance(cell, CoinsCell):
             btn.label = f'Collect {cell.coins:,} coins'
             btn.emoji = Emojis.coin
         elif isinstance(cell, OrbsCell):
             btn.label = f'Collect {cell.orbs:,} orbs' if cell.orbs != 1 else 'Collect orb'
             btn.emoji = Emojis.orb
-        elif self.state.backpack_occupied + cell.item.volume > self.state.backpack.capacity:
+        elif not self.state.can_carry(cell):
             btn.label = 'Your backpack is too full!'
             btn.disabled = True
             btn.emoji = None
@@ -735,6 +747,10 @@ class ActiveDrillsView(ui.LayoutView):
             s = '' if len(available) == 1 else 's'
             self.add_item(ui.TextDisplay(f'You have {len(available)} available drill{s} to place.'))
             self.add_item(ui.ActionRow().add_item(self._place_drill_select))
+        else:
+            self.add_item(ui.TextDisplay(
+                'You have no drills available to place. Buy, charge, and upgrade your drills with `/dig drills`.'
+            ))
 
 
 class DiggingActionRow(ui.ActionRow['DiggingSession']):
@@ -778,10 +794,8 @@ class DiggingActionRow(ui.ActionRow['DiggingSession']):
         except StopIteration:
             return await itx.response.send_message('You have no drill placed here.', ephemeral=True)
 
-        self.state.drills.remove(manifest)
         async with self.view.ctx.db.acquire() as conn:
             await manifest.drill.set_idle(connection=conn)
-            await self.state.biome_record.save(connection=conn)
 
         self.view.container.update()
         await itx.response.edit_message(view=self.view, attachments=[await self.view.generate_image()])
@@ -794,9 +808,9 @@ class DiggingActionRow(ui.ActionRow['DiggingSession']):
             return
 
         await inventory.add_item(Items.dynamite, -1)
-        total_hp, added = self.state.surrounding_dig(10)  # TODO: upgradable dynamite
+        total_hp, added = self.state.surrounding_dig(self.state.digging.dynamite_power)
 
-        display = self.state.get_collected_display(added)
+        display = self.state.get_collected_display(added) or 'Nothing this time.'
         embed = Embed(timestamp=utcnow(), color=Colors.success)
         embed.description = f'\U0001f4a5 Dealt **{round(total_hp)} HP** to surrounding blocks!'
         embed.set_author(name='Used Dynamite!')
@@ -813,11 +827,7 @@ class DiggingActionRow(ui.ActionRow['DiggingSession']):
             self.add_item(self.railgun)
             down = self.state.grid[self.state.y + 1][self.state.x]
             self.railgun.disabled = (
-                not self.state.digging.railgun_available
-                or (
-                    isinstance(down, ItemCell)
-                    and self.state.backpack_occupied + down.item.volume > self.state.backpack.capacity
-                )
+                not self.state.digging.railgun_available or not self.state.can_carry(down)
             )
 
         dynamite = self.state.inventory.cached.quantity_of(Items.dynamite)
@@ -859,6 +869,8 @@ class DiggingExitRow(ui.ActionRow['DiggingSession']):
     async def base_surface(self) -> dict:
         self.view.stop()
         self.view.remove_item(self)
+        async with self.view.ctx.db.acquire() as conn:
+            await self.state.recall_drills(conn)  # They can still collect items, so do this before giving rewards
         self.view.container.update()
 
         depth = self.state.depth
@@ -893,7 +905,7 @@ class DiggingExitRow(ui.ActionRow['DiggingSession']):
                     connection=conn,
                 )
             if quest := self.state.quests.get_active_quest(QuestTemplates.dig_stamina):
-                await quest.add_progress(self.state.max_stamina - self.state.stamina, connection=conn)
+                await quest.add_progress(self.state.stamina_used, connection=conn)
 
             await self.state.collected.apply(self.state.record, connection=conn)
             await self.state.biome_record.finish_session(connection=conn)
@@ -926,7 +938,7 @@ class DiggingExitRow(ui.ActionRow['DiggingSession']):
             and self.state.backpack_occupied / self.state.backpack.capacity < 0.5
         ) and not await self.view.ctx.confirm(
             'Are you sure you want to surface now? You still have stamina left and space in your backpack.\n'
-            '-# You will have to wait a bit before digging again.',
+            '-# You can exit instead to continue later. Your stamina refills over time either way.',
             true='Yes, end my digging session and surface!',
             false='No, I want to keep digging.',
             interaction=itx,
@@ -957,15 +969,11 @@ class DiggingExitRow(ui.ActionRow['DiggingSession']):
             self.view.remove_item(self)
             return
 
-        target_cell = self.state.target_cell
-        target_exceeds_volume = (
-            isinstance(target_cell, ItemCell)
-            and self.state.backpack_occupied + target_cell.item.volume > self.state.backpack.capacity
-        )
-        should_surface = self.state.stamina <= 0 or target_exceeds_volume
+        backpack_full = not self.state.can_carry(self.state.target_cell)
+        should_surface = self.state.stamina <= 0 or backpack_full
         self.surface.style = ButtonStyle.success if should_surface else ButtonStyle.secondary
         self.surface.emoji = '\u23eb' if should_surface else None
-        if not should_surface:
+        if not backpack_full:
             self.add_item(self.exit)
         self.add_item(self.surface)
 
@@ -991,9 +999,9 @@ class DiggingSession(UserLayoutView):
         await self.state.prepare()
         await self.state.prepare_static_assets()
         self.state.normalize()
+        await self.state.apply_drills()
         self.container.update()
 
-        await self.state.apply_drills()
         self._update_task = self.ctx.bot.loop.create_task(self.state.start_update_loop(self))
 
     async def generate_image(self, *, draw_hp: bool = True) -> File:
@@ -1017,8 +1025,8 @@ class DiggingSession(UserLayoutView):
         self._message = await itx.followup.send(**kwargs, ephemeral=True, wait=True)
 
     async def on_timeout(self) -> None:
-        # Backpack depleted? Surface automatically
-        if self.state.backpack_occupied >= self.state.backpack.capacity or self.state.stamina <= 0:
+        # Backpack full? Surface automatically
+        if self.state.backpack_occupied >= self.state.backpack.capacity:
             await self.ctx.maybe_edit(**await self.action_row.base_surface())
         else:
             await self.ctx.maybe_edit(**await self.action_row.base_exit(is_timeout=True))
@@ -1065,6 +1073,11 @@ class DiggingState:
         Image.NEAREST,
     )
     VISIBILITY: int = 2
+    VISIBLE_OFFSETS: ClassVar[list[tuple[int, int]]] = [
+        (dx, dy)
+        for dx, dy in product(range(-VISIBILITY, VISIBILITY + 1), repeat=2)
+        if hypot(dx, dy) <= 2  # class variables are not accessible here
+    ]
     GEN_IMAGES_PER_DIRT: int = 8
 
     # Cache for generated images
@@ -1086,6 +1099,8 @@ class DiggingState:
         self.explored: set[tuple[int, int]] = set()
         self.collected: Reward = Reward()
 
+        self.stamina_used: int = 0
+
         self._is_from_raw: bool = False
         self.__prepared: bool = False
 
@@ -1097,6 +1112,25 @@ class DiggingState:
     def backpack_occupied(self) -> int:
         """Returns the number of storage units occupied in the backpack."""
         return sum(quantity * item.volume for item, quantity in self.collected.items.items())
+
+    def can_carry(self, cell: Cell) -> bool:
+        """Returns whether the contents of the cell fit into the backpack."""
+        return (
+            not isinstance(cell, ItemCell)
+            or self.backpack_occupied + cell.item.volume <= self.backpack.capacity
+        )
+
+    @property
+    def stamina(self) -> int:
+        return self.digging.stamina
+
+    @property
+    def max_stamina(self) -> int:
+        return self.digging.max_stamina
+
+    def use_stamina(self) -> None:
+        self.digging.use_stamina()
+        self.stamina_used += 1
 
     @executor_function
     def open_sized(self, fp: BytesIO, size: tuple[int, int]) -> Image.Image:
@@ -1131,19 +1165,14 @@ class DiggingState:
 
         self.coin_multiplier: float = 1.0
         self.hp_multiplier: float = 1.0
-        self.max_stamina: int = 100 + 20 * self.record.prestige
 
         if hamster := self.pets.get_active_pet(Pets.hamster):
             self.coin_multiplier += 0.02 + hamster.level * 0.002
-        if armadillo := self.pets.get_active_pet(Pets.armadillo):
-            self.max_stamina += armadillo.level + 1
         if jaguar := self.pets.get_active_pet(Pets.jaguar):
             self.hp_multiplier += 0.05 + jaguar.level * 0.01
         if tiger := self.pets.get_active_pet(Pets.tiger):
-            self.max_stamina += tiger.level * 2 + 2
             self.hp_multiplier += 0.1 + tiger.level * 0.02
 
-        self.stamina: int = self.max_stamina  # TODO: unified stamina system
         self.grid: list[list[Cell]] = [self.generate_row(y) for y in self.y_range if y >= 0]
         self.drills: list[DrillRenderManifest] = []
 
@@ -1166,7 +1195,7 @@ class DiggingState:
 
     def generate_row(self, y: int) -> list[Cell]:
         layer = self.biome.get_layer(y)
-        base = [ItemCell(layer.dirt) for _ in range(self.GRID_WIDTH)]
+        base = [ItemCell(layer.dirt, biome=self.biome) for _ in range(self.GRID_WIDTH)]
         if y == 0:
             return base
 
@@ -1177,16 +1206,15 @@ class DiggingState:
         for pos in positions:
             item = weighted_choice(layer.items)
             if item is None:
-                try:
-                    orb_chance = max(0, 0.7 - 1 / abs(y - 1) ** 0.4)  # TODO: make orb drop qty & chance more dynamic with biome
-                except ZeroDivisionError:
-                    orb_chance = 0.0
+                multiplier = self.biome.orb_multiplier
+                orb_chance = 0.0 if y <= 1 else min(0.8, multiplier * max(0.0, 0.7 - 1 / (y - 1) ** 0.4))
+                max_orbs = min(255, max(1, round(multiplier * (1 + y / 100))))
 
-                base[pos] = OrbsCell(1) if random.random() < orb_chance else CoinsCell(
+                base[pos] = OrbsCell(random.randint(1, max_orbs)) if random.random() < orb_chance else CoinsCell(
                     round(random.uniform(10 * y, 20 * y) * self.coin_multiplier)
                 )
             else:
-                base[pos] = ItemCell(item)
+                base[pos] = ItemCell(item, biome=self.biome)
 
         return base
 
@@ -1325,8 +1353,7 @@ class DiggingState:
         if y < 2:
             return True
 
-        v_sq = self.VISIBILITY ** 2
-        return any((ex - x) ** 2 + (ey - y) ** 2 <= v_sq for ex, ey in self.explored)  # TODO: this is an expensive check
+        return any((x + dx, y + dy) in self.explored for dx, dy in self.VISIBLE_OFFSETS)
 
     @executor_function
     def _generate_image(self, *, active: bool = True, draw_hp: bool = False) -> BytesIO:
@@ -1359,7 +1386,7 @@ class DiggingState:
                     image.paste(cell_image, (px + self.OVERLAY_PADDING, py + self.OVERLAY_PADDING), cell_image)
 
                 if draw_hp and isinstance(cell, ItemCell):
-                    alpha = int(255 * max(0.0, cell.hp / cell.item.hp + 0.2))
+                    alpha = int(255 * max(0.0, cell.hp / cell.max_hp + 0.2))
                     if alpha > 255:
                         continue
 
@@ -1474,10 +1501,7 @@ class DiggingState:
         while remaining > 0:
             cell = self.target_cell
             if remaining >= cell.hp:
-                if (
-                    isinstance(cell, ItemCell)
-                    and self.backpack_occupied + cell.item.volume > self.backpack.capacity
-                ):
+                if not self.can_carry(cell):
                     break
                 remaining -= self.target_cell.hp
                 added += self.move()
@@ -1487,28 +1511,36 @@ class DiggingState:
 
         hp = total_hp - remaining
         if quest := self.quests.get_active_quest(QuestTemplates.dig_hp):
-            self.bot.loop.create_task(quest.add_progress(hp))
+            self.bot.loop.create_task(quest.add_progress(int(hp)))
 
         return hp, added
 
     async def apply_drills(self, conn=None, /) -> tuple[int, Reward]:
+        """Applies the work which drills have done since the last update."""
         total_hp = 0
         added = Reward()
         old_position = self.position
         old_target = self.target
 
-        new_drills = []
-        for position, drill in self.drills:
-            self.position = position
-            total_hp += drill.missed_hp
-            hp_dealt, reward = self.cascading_dig(drill.missed_hp)
+        # Our position is temporarily changed here, so nothing in here can be awaited.
+        # Otherwise, someone could dig with the position of their drill.
+        worked = []
+        for manifest in self.drills:
+            drill = manifest.drill
+            if not (missed_hp := drill.take_missed_hp()):
+                continue
+
+            self.position = manifest.position
+            hp_dealt, reward = self.cascading_dig(missed_hp)
+            manifest.x, manifest.y = self.position
+            total_hp += hp_dealt
             added += reward
 
             # +1 XP per 3 HP dealt (base)
             # +1 XP per 500 coins
             # +3 XP per orb
             # +5 XP per normal item, +15 XP per legendary item, +30 XP per mythic item (non-dirt only)
-            xp = hp_dealt // 3 + reward.coins // 500 + reward.orbs * 3
+            xp = int(hp_dealt) // 3 + reward.coins // 500 + reward.orbs * 3
             for item, quantity in reward.items.items():
                 if item.type is ItemType.dirt:
                     continue
@@ -1519,16 +1551,23 @@ class DiggingState:
                 else:
                     xp += quantity * 5
 
-            await drill.add_exp(xp, connection=conn)
-            await drill.update_active_state(connection=conn)
-            new_drills.append(DrillRenderManifest(*self.position, drill))
+            drill.total_exp += xp
+            worked.append(drill)
 
-        self.drills = new_drills
         self.position = old_position
         self.target = old_target
-        self.cleanup_explored()
-        self.normalize()
+        if worked:
+            self.cleanup_explored()
+            self.normalize()
+
+        for drill in worked:
+            await drill.save_progress(connection=conn)
         return total_hp, added
+
+    async def recall_drills(self, conn=None, /) -> None:
+        """Removes all drills from this session and starts recharging them."""
+        for manifest in list(self.drills):
+            await manifest.drill.recharge(connection=conn)
 
     async def start_update_loop(self, monitor: DiggingSession) -> None:
         while not monitor.is_finished():
@@ -1559,10 +1598,7 @@ class DiggingState:
                     continue
 
                 cell = self.grid[y][x]
-                if (
-                    cell.is_empty
-                    or isinstance(cell, ItemCell) and self.backpack_occupied + cell.item.volume > self.backpack.capacity
-                ):
+                if cell.is_empty or not self.can_carry(cell):
                     continue
 
                 damage = base_hp / distance
@@ -1577,7 +1613,7 @@ class DiggingState:
             self.move()
 
         if quest := self.quests.get_active_quest(QuestTemplates.dig_hp):
-            self.bot.loop.create_task(quest.add_progress(total_hp))
+            self.bot.loop.create_task(quest.add_progress(int(total_hp)))
 
         return total_hp, added
 
@@ -1629,8 +1665,7 @@ class DiggingState:
         raw = b64decode(data.explored)
         explored = (int.from_bytes(raw[i:i + 2], 'big') for i in range(0, len(raw), 2))
         self.explored |= {(coord % width, coord // width) for coord in explored}
-        self.stamina = data.stamina
-        self.max_stamina = data.max_stamina
+        self.stamina_used = data.stamina_used
         self.backpack = get_by_key(Backpacks, data.backpack)
         self.shovel = get_by_key(Items, data.shovel) if data.shovel else None
         self.pickaxe = get_by_key(Items, data.pickaxe) if data.pickaxe else None
@@ -1642,7 +1677,7 @@ class DiggingState:
         self.drills = [
             DrillRenderManifest(coord % width, coord // width, cached_drills[drill_id])
             for coord, drill_id in data.drills
-            if drill_id in cached_drills
+            if drill_id in cached_drills and cached_drills[drill_id].is_drilling_in(biome)
         ]
         return self
 
@@ -1688,24 +1723,25 @@ class DiggingState:
         if not lossy:
             return b''.join(map(self._serialize_row, self.grid))
 
-        # only serialize first few visible rows + currently visible rows
+        # only serialize first few visible rows + everything starting from what is currently visible (or being drilled)
         surface_bottom = ceil((self.IMAGE_HEIGHT - self.Y_OFFSET) / self.CELL_WIDTH)
         surface_rows = self.grid[:surface_bottom]
-        visible_rows = self.grid[self.y_range.start:self.y_range.stop]
+        start = min([self.y_range.start, *(manifest.y for manifest in self.drills)])
+        remaining_rows = self.grid[max(0, start):]
 
-        missing = self.y_range.start - surface_bottom
+        missing = start - surface_bottom
         if missing <= 2:  # not worth it
             return self.serialize_grid(lossy=False)
         lossy_rows = b''
         while missing > 0:
             batch = min(missing, 255)
-            lossy_rows += _GridParser.OP_LOSSY_ROWS.to_bytes() + missing.to_bytes()
+            lossy_rows += _GridParser.OP_LOSSY_ROWS.to_bytes() + batch.to_bytes()
             missing -= batch
 
         return (
             b''.join(map(self._serialize_row, surface_rows))
             + lossy_rows
-            + b''.join(map(self._serialize_row, visible_rows))
+            + b''.join(map(self._serialize_row, remaining_rows))
         )
 
     def serialize(self, *, lossy_grid: bool = False) -> RawDiggingState:
@@ -1734,8 +1770,7 @@ class DiggingState:
             explored=b64encode(explored).decode('ascii'),
             grid=self.serialize_grid(lossy=lossy_grid),
             grid_width=self.GRID_WIDTH,
-            stamina=self.stamina,
-            max_stamina=self.max_stamina,
+            stamina_used=self.stamina_used,
             backpack=self.backpack.key,
             shovel=self.shovel.key if self.shovel else None,
             pickaxe=self.pickaxe.key if self.pickaxe else None,
@@ -1771,8 +1806,7 @@ class RawDiggingState(NamedTuple):
     grid: bytes
     grid_width: int
 
-    stamina: int
-    max_stamina: int
+    stamina_used: int
     backpack: str
     shovel: str | None
     pickaxe: str | None
@@ -1784,7 +1818,10 @@ class RawDiggingState(NamedTuple):
     def from_bytes(cls, raw: bytes | bytearray, *, decompress: bool = True) -> Self:
         if decompress:
             raw = zlib.decompress(raw)
-        return cls(*ormsgpack.unpackb(raw))
+        values = ormsgpack.unpackb(raw)
+        if len(values) == 14:  # Legacy format, where stamina and max stamina were stored per session
+            values[6:8] = [0]
+        return cls(*values)
 
     def to_bytes(self, *, compress: bool = True) -> bytes:
         out = ormsgpack.packb(list(self))
