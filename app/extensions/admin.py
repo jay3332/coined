@@ -6,11 +6,11 @@ import json
 from asyncio import subprocess, create_subprocess_exec
 from asyncio.subprocess import PIPE
 from io import StringIO
-from typing import Any, NamedTuple, TYPE_CHECKING, Type, TypeAlias
+from typing import Any, NamedTuple, TYPE_CHECKING
 
 import discord
 import tabulate
-from jishaku.codeblocks import codeblock_converter
+from jishaku.codeblocks import Codeblock
 
 from app.core import Cog, Context, REPLY, group
 from app.database import Migrator
@@ -22,12 +22,8 @@ from app.util.views import UserView
 from config import Colors, Emojis
 
 if TYPE_CHECKING:
-    from jishaku.codeblocks import Codeblock
-
     from app.core import Bot
     from app.util.types import CommandResponse, TypedInteraction
-
-    codeblock_converter: TypeAlias = Type[Codeblock]
 
 
 class GitPullOutput(NamedTuple):
@@ -105,7 +101,7 @@ class Admin(Cog):
         await ctx.send_help(ctx.command)
 
     @database.command(aliases={'run', 'query', 'fetch', 'q'})
-    async def sql(self, ctx: Context, *, sql: codeblock_converter) -> Any:
+    async def sql(self, ctx: Context, *, sql: Codeblock) -> Any:
         """Fetches the results of a SQL query."""
         async with ctx.typing():
             with Timer() as timer:
@@ -137,7 +133,7 @@ class Admin(Cog):
         await ctx.send_help(ctx.command)
 
     @migrations.command('add', aliases={'+', 'new', 'create'})
-    async def db_migrations_add(self, ctx: Context, name: str, *, sql: codeblock_converter) -> str:
+    async def db_migrations_add(self, ctx: Context, name: str, *, sql: Codeblock) -> str:
         """Creates a new migration."""
         out = StringIO()
 
