@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 from asyncio import gather
-from datetime import datetime, timedelta
-from functools import cache
+from functools import cache, lru_cache
 from io import BytesIO
 from typing import Any, ClassVar, Final, TYPE_CHECKING
 
@@ -38,13 +37,21 @@ def _shorten_price(price: int) -> str:
 
 
 class FarmRenderer:
-    """Draws a section of a farm. Everything which doesn't depend on the farm itself is only loaded once."""
+    """Draws a section of a farm.
 
-    CELL: Final[ClassVar[int]] = 80
-    GAP: Final[ClassVar[int]] = 4
-    LEFT: Final[ClassVar[int]] = 46
-    TOP: Final[ClassVar[int]] = 40
-    PADDING: Final[ClassVar[int]] = 10
+    Every possible look of a cell is only drawn once and reused by all farms, so that rendering is nothing but copying
+    opaque tiles. JPEG is used because encoding a PNG would take several times longer than everything else combined.
+    """
+
+    CELL: Final[ClassVar[int]] = 56
+    STEP: Final[ClassVar[int]] = CELL + 3
+    LEFT: Final[ClassVar[int]] = 34
+    TOP: Final[ClassVar[int]] = 30
+    WIDTH: Final[ClassVar[int]] = LEFT + VIEW_SIZE * STEP + 5
+    HEIGHT: Final[ClassVar[int]] = TOP + VIEW_SIZE * STEP + 5
+
+    BAR_START: Final[ClassVar[int]] = 8
+    BAR_WIDTH: Final[ClassVar[int]] = CELL - 2 * BAR_START
 
     BACKGROUND: Final[ClassVar[tuple[int, int, int]]] = (62, 84, 31)
     LABEL_COLOR: Final[ClassVar[tuple[int, int, int]]] = (238, 243, 205)
@@ -52,21 +59,6 @@ class FarmRenderer:
     BAR_COLOR: Final[ClassVar[tuple[int, int, int]]] = (139, 207, 72)
 
     crop_images: ClassVar[dict[str, Image.Image]] = {}  # emoji -> image
-
-    @staticmethod
-    @cache
-    def tile(name: str) -> Image.Image:
-        return Image.open(f'assets/farming/{name}.png').convert('RGBA')
-
-    @staticmethod
-    @cache
-    def font(size: int) -> ImageFont.FreeTypeFont:
-        return ImageFont.load_default(size)
-
-    @classmethod
-    @cache
-    def sized_crop(cls, emoji: str, size: int) -> Image.Image:
-        return cls.crop_images[emoji].resize((size, size), Image.LANCZOS)
 
     @classmethod
     async def prepare(cls, ctx: Context, emojis: set[str]) -> None:
@@ -76,7 +68,89 @@ class FarmRenderer:
                 data = await response.read()
             cls.crop_images[emoji] = Image.open(BytesIO(data)).convert('RGBA')
 
-        await gather(*map(load, emojis - cls.crop_images.keys()))
+        if missing := emojis - cls.crop_images.keys():
+            await gather(*map(load, missing))
+
+    @staticmethod
+    @cache
+    def _font(size: int) -> ImageFont.FreeTypeFont:
+        return ImageFont.load_default(size)
+
+    @classmethod
+    @lru_cache(maxsize=8)  # most farms only have land in the first few sections
+    def _base(cls, left: int, top: int) -> Image.Image:
+        """The labels and locked land of a section. This is shared, so it must not be modified."""
+        image = Image.new('RGB', (cls.WIDTH, cls.HEIGHT), cls.BACKGROUND)
+        draw = ImageDraw.Draw(image)
+        label = dict(
+            font=cls._font(19), fill=cls.LABEL_COLOR, stroke_width=0.5, stroke_fill=cls.LABEL_COLOR, anchor='mm',
+        )
+        locked = cls._land('locked')
+
+        for i in range(VIEW_SIZE):
+            center = i * cls.STEP + cls.CELL // 2
+            draw.text((cls.LEFT + center, cls.TOP // 2), CropInfo.get_letters(left + i), **label)
+            draw.text((cls.LEFT // 2, cls.TOP + center), str(top + i + 1), **label)
+            for j in range(VIEW_SIZE):
+                image.paste(locked, (cls.LEFT + i * cls.STEP, cls.TOP + j * cls.STEP))
+        return image
+
+    @classmethod
+    @cache
+    def _land(cls, name: str) -> Image.Image:
+        tile = Image.new('RGB', (cls.CELL, cls.CELL), cls.BACKGROUND)
+        overlay = Image.open(f'assets/farming/{name}.png').convert('RGBA')
+        tile.paste(overlay, (0, 0), overlay)
+        return tile
+
+    @classmethod
+    @cache
+    def _buyable(cls, price: int) -> Image.Image:
+        tile = cls._land('buyable').copy()
+        ImageDraw.Draw(tile).text(
+            (cls.CELL // 2, cls.CELL // 2), _shorten_price(price),
+            font=cls._font(15), fill=(255, 255, 255), stroke_width=2, stroke_fill=(70, 88, 25), anchor='mm',
+        )
+        return tile
+
+    @classmethod
+    @cache
+    def _crop(cls, emoji: str, bar: int) -> Image.Image:
+        """Draws a crop which has grown by the given number of pixels of its progress bar."""
+        tile = cls._land('soil').copy()
+        if bar >= cls.BAR_WIDTH:
+            overlay = Image.open('assets/farming/ready.png').convert('RGBA')
+            tile.paste(overlay, (0, 0), overlay)
+            size = 42
+            y = (cls.CELL - size) // 2
+        else:
+            size = 20 + 16 * bar // cls.BAR_WIDTH
+            y = 42 - size
+
+            draw = ImageDraw.Draw(tile)
+            x = cls.BAR_START
+            draw.rounded_rectangle((x, 44, x + cls.BAR_WIDTH - 1, 49), radius=2, fill=cls.BAR_BACKGROUND)
+            if bar >= 4:
+                draw.rounded_rectangle((x, 44, x + bar - 1, 49), radius=2, fill=cls.BAR_COLOR)
+
+        crop = cls.crop_images[emoji].resize((size, size), Image.LANCZOS)
+        tile.paste(crop, ((cls.CELL - size) // 2, y), crop)
+        return tile
+
+    @classmethod
+    def _compose(cls, left: int, top: int, cells: dict[tuple[int, int], tuple[str | None, float]]) -> Image.Image:
+        image = cls._base(left, top).copy()
+        for y in range(top, top + VIEW_SIZE):
+            for x in range(left, left + VIEW_SIZE):
+                if cell := cells.get((x, y)):
+                    emoji, progress = cell
+                    tile = cls._crop(emoji, int(progress * cls.BAR_WIDTH)) if emoji else cls._land('soil')
+                elif (x - 1, y) in cells or (x + 1, y) in cells or (x, y - 1) in cells or (x, y + 1) in cells:
+                    tile = cls._buyable(get_land_buy_price(x, y))
+                else:
+                    continue
+                image.paste(tile, (cls.LEFT + (x - left) * cls.STEP, cls.TOP + (y - top) * cls.STEP))
+        return image
 
     @classmethod
     @executor_function
@@ -85,75 +159,10 @@ class FarmRenderer:
 
         ``cells`` maps all land which is owned to the emoji of its crop and how much of it has grown, from 0 to 1.
         """
-        step = cls.CELL + cls.GAP
-        size = VIEW_SIZE * step - cls.GAP + cls.PADDING
-        image = Image.new('RGB', (cls.LEFT + size, cls.TOP + size), cls.BACKGROUND)
-        draw = ImageDraw.Draw(image)
-        label = dict(font=cls.font(26), fill=cls.LABEL_COLOR, stroke_width=1, stroke_fill=cls.LABEL_COLOR, anchor='mm')
-
-        for i in range(VIEW_SIZE):
-            center = i * step + cls.CELL // 2
-            draw.text((cls.LEFT + center, cls.TOP // 2), CropInfo.get_letters(left + i), **label)
-            draw.text((cls.LEFT // 2, cls.TOP + center), str(top + i + 1), **label)
-
-        for row in range(VIEW_SIZE):
-            for column in range(VIEW_SIZE):
-                x, y = left + column, top + row
-                position = cls.LEFT + column * step, cls.TOP + row * step
-                if (x, y) in cells:
-                    cls._draw_land(image, draw, position, *cells[x, y])
-                elif any(neighbor in cells for neighbor in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1))):
-                    cls._draw_buyable(image, draw, position, get_land_buy_price(x, y))
-                else:
-                    cls._paste(image, cls.tile('locked'), position)
-
         buffer = BytesIO()
-        image.save(buffer, 'PNG', compress_level=3)
+        cls._compose(left, top, cells).save(buffer, 'JPEG', quality=92, subsampling=0)
         buffer.seek(0)
         return buffer
-
-    @staticmethod
-    def _paste(image: Image.Image, overlay: Image.Image, position: tuple[int, int]) -> None:
-        image.paste(overlay, position, overlay)
-
-    @classmethod
-    def _draw_buyable(
-        cls, image: Image.Image, draw: ImageDraw.ImageDraw, position: tuple[int, int], price: int,
-    ) -> None:
-        cls._paste(image, cls.tile('buyable'), position)
-        draw.text(
-            (position[0] + cls.CELL // 2, position[1] + cls.CELL // 2), _shorten_price(price),
-            font=cls.font(20), fill=(255, 255, 255), stroke_width=3, stroke_fill=(70, 88, 25), anchor='mm',
-        )
-
-    @classmethod
-    def _draw_land(
-        cls,
-        image: Image.Image,
-        draw: ImageDraw.ImageDraw,
-        position: tuple[int, int],
-        emoji: str | None,
-        progress: float,
-    ) -> None:
-        cls._paste(image, cls.tile('soil'), position)
-        if emoji is None:
-            return
-
-        px, py = position
-        if progress >= 1:
-            cls._paste(image, cls.tile('ready'), position)
-            size = 58
-            cls._paste(image, cls.sized_crop(emoji, size), (px + (cls.CELL - size) // 2, py + (cls.CELL - size) // 2))
-            return
-
-        # Crops become bigger as they grow, in steps so that only a few sizes have to be cached
-        size = 28 + 5 * int(progress * 6)
-        cls._paste(image, cls.sized_crop(emoji, size), (px + (cls.CELL - size) // 2, py + 60 - size))
-
-        x1, x2, y1, y2 = px + 12, px + cls.CELL - 13, py + 63, py + 70
-        draw.rounded_rectangle((x1, y1, x2, y2), radius=3, fill=cls.BAR_BACKGROUND)
-        if (end := x1 + round((x2 - x1) * progress)) >= x1 + 6:
-            draw.rounded_rectangle((x1, y1, end, y2), radius=3, fill=cls.BAR_COLOR)
 
 
 class FarmMoveButton(ui.Button['FarmView']):
@@ -169,6 +178,13 @@ class FarmMoveButton(ui.Button['FarmView']):
         view = self.view
         view.left, view.top = self.target
         await view.refresh(interaction)
+
+
+class FarmPlaceholderButton(ui.Button['FarmView']):
+    """Does nothing, but puts the button for moving up right above the one for moving down."""
+
+    def __init__(self) -> None:
+        super().__init__(label='\u200b', style=discord.ButtonStyle.secondary, disabled=True)
 
 
 class FarmRefreshButton(ui.Button['FarmView']):
@@ -191,66 +207,60 @@ class FarmView(UserLayoutView):
     def manager(self) -> CropManager:
         return self.record.crop_manager
 
-    def _ready_at(self, info: CropInfo) -> datetime:
-        return info.last_harvest + timedelta(seconds=self.manager.get_harvest_time(info.crop))
-
     async def update(self) -> discord.File:
         """Updates all components. Returns the image, which has to be sent along with them."""
         now = discord.utils.utcnow()
         cells: dict[tuple[int, int], tuple[str | None, float]] = {}
-        upcoming: list[datetime] = []
+        harvest_times: dict[str, float] = {}  # these depend on pets, which makes them slow to calculate for every cell
         ready = 0
 
         for position, info in self.manager.cached.items():
-            if info.crop is None:
+            if (crop := info.crop) is None:
                 cells[position] = None, 0
                 continue
 
-            ready_at = self._ready_at(info)
-            if ready_at <= now:
-                ready += 1
-                progress = 1
-            else:
-                upcoming.append(ready_at)
-                total = (ready_at - info.last_harvest).total_seconds()
-                progress = min(0.99, max(0, (now - info.last_harvest).total_seconds() / total))
-            cells[position] = info.crop.emoji, progress
+            if (duration := harvest_times.get(crop.key)) is None:
+                duration = harvest_times[crop.key] = self.manager.get_harvest_time(crop)
+            progress = (now - info.last_harvest).total_seconds() / duration
+            ready += progress >= 1
+            cells[position] = crop.emoji, max(0, min(1, progress))
 
         await FarmRenderer.prepare(self.ctx, {
-            emoji for (x, y), (emoji, _) in cells.items()
-            if emoji and 0 <= x - self.left < VIEW_SIZE and 0 <= y - self.top < VIEW_SIZE
+            cell[0]
+            for x in range(self.left, self.left + VIEW_SIZE)
+            for y in range(self.top, self.top + VIEW_SIZE)
+            if (cell := cells.get((x, y))) and cell[0]
         })
-        file = discord.File(await FarmRenderer.render(self.left, self.top, cells), filename='farm.png')
-
-        empty = len(cells) - ready - len(upcoming)
-        status = f'**{ready:,}** ready \u2022 **{len(upcoming):,}** growing \u2022 **{empty:,}** empty'
-        if upcoming:
-            status += f'\n-# Next crop is ready {format_dt(min(upcoming), "R")}'
-        self._build(status)
+        file = discord.File(await FarmRenderer.render(self.left, self.top, cells), filename='farm.jpg')
+        self._build(ready)
         return file
 
-    def _build(self, status: str) -> None:
+    def _build(self, ready: int) -> None:
         self.clear_items()
         container: ui.Container[Any] = ui.Container(accent_colour=Colors.primary)
         container.add_item(ui.Section(
-            f'### {discord.utils.escape_markdown(self.ctx.author.display_name)}\'s Farm\n{status}',
+            f'### {discord.utils.escape_markdown(self.ctx.author.display_name)}\'s Farm',
             accessory=FarmRefreshButton(),
         ))
-        container.add_item(ui.MediaGallery(discord.MediaGalleryItem('attachment://farm.png')))
+        container.add_item(ui.MediaGallery(discord.MediaGalleryItem('attachment://farm.jpg')))
+        container.add_item(ui.ActionRow(
+            FarmPlaceholderButton(),
+            FarmMoveButton(self, '\u2b06', 0, -1),
+            FarmPlaceholderButton(),
+        ))
         container.add_item(ui.ActionRow(
             FarmMoveButton(self, '\u2b05', -1, 0),
-            FarmMoveButton(self, '\u2b06', 0, -1),
             FarmMoveButton(self, '\u2b07', 0, 1),
             FarmMoveButton(self, '\u27a1', 1, 0),
         ))
         container.add_item(ui.ActionRow(StaticCommandButton(
-            label='Harvest All',
+            label=f'Harvest All ({ready:,} {"crop" if ready == 1 else "crops"} ready)',
             style=discord.ButtonStyle.success,
             emoji='\U0001f33e',
             command=self.ctx.bot.get_command('harvest'),
         )))
         buy_mention = self.ctx.bot.tree.get_app_command('farm buy').mention
-        container.add_item(ui.TextDisplay(f'-# Buy the land with a price on it using {buy_mention}.'))
+        container.add_item(ui.TextDisplay(f'-# Use {buy_mention} to buy a patch of land.'))
         self.add_item(container)
 
     async def refresh(self, interaction: TypedInteraction) -> None:
