@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import random
+import struct
 import zlib
 from asyncio import gather, sleep
 from base64 import b64decode, b64encode, urlsafe_b64encode
@@ -15,7 +16,7 @@ from typing import ClassVar, Literal, NamedTuple, TypeAlias, Self, TYPE_CHECKING
 import ormsgpack
 from discord import ButtonStyle, Embed, File, HTTPException, MediaGalleryItem, Message, SelectOption, ui
 from discord.utils import MISSING, format_dt, utcnow
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 from app.data.digging import Backpack, Backpacks, Biome, Biomes, DrillSkins
 from app.data.pets import Pets
@@ -1125,6 +1126,27 @@ class DrillRenderManifest:
         return iter((self.position, self.drill))
 
 
+def encode_png(image: Image.Image) -> bytes:
+    """Encodes an RGBA image as a PNG.
+
+    Pillow tries every filter on each row, which takes much longer than drawing the image and barely makes it smaller.
+    This uses no filters and fast compression instead, and other threads can run while zlib is compressing.
+    """
+    width, height = image.size
+    raw, stride = image.tobytes(), width * 4
+    rows = b''.join(b'\0' + raw[i:i + stride] for i in range(0, len(raw), stride))
+
+    def chunk(name: bytes, data: bytes) -> bytes:
+        return struct.pack('>I', len(data)) + name + data + struct.pack('>I', zlib.crc32(name + data))
+
+    return (
+        b'\x89PNG\r\n\x1a\n'
+        + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0))  # 8 bits per channel, RGBA
+        + chunk(b'IDAT', zlib.compress(rows, 1))
+        + chunk(b'IEND', b'')
+    )
+
+
 class DiggingState:
     DUG_COLOR: RGB = (88, 50, 15)
     BG_COLOR: RGB = (72, 48, 13, 150)  # Transparent background
@@ -1160,6 +1182,7 @@ class DiggingState:
     backdrops: ClassVar[dict[Biome, Image.Image]] = {}
     image_cache: ClassVar[dict[str, Image.Image]] = {Emojis.coin: coin_image}  # emoji -> Image
     dirt_images: ClassVar[dict[Item, list[Image.Image]]] = {}
+    tile_cache: ClassVar[dict[tuple[Item, int, str], Image.Image]] = {}  # dirt, dirt index, emoji -> Image
 
     def __init__(self, record: UserRecord, biome: Biome = Biomes.backyard) -> None:
         self.record: UserRecord = record
@@ -1409,13 +1432,7 @@ class DiggingState:
     async def prepare_avatar_asset(self, user: AnyUser) -> None:
         self.avatar_image: Image.Image = await self.fetch_avatar(user)
 
-        mask = self.AVATAR_MASK.copy()
-        for x in range(self.OVERLAY_WIDTH):
-            for y in range(self.OVERLAY_WIDTH):
-                r, g, b, a = self.avatar_image.getpixel((x, y))
-                mask_a = mask.getpixel((x, y))
-                mask.putpixel((x, y), min(a, mask_a))
-        self.avatar_image.putalpha(mask)
+        self.avatar_image.putalpha(ImageChops.darker(self.avatar_image.getchannel('A'), self.AVATAR_MASK))
 
     async def prepare_assets(self) -> None:
         for layer in set(self.biome.get_layer(y) for y in (self.y_range.start, self.greatest_visible_y)):
@@ -1437,10 +1454,12 @@ class DiggingState:
             if emoji not in self.image_cache:
                 emojis.add(emoji)
 
-        for emoji in emojis:
-            fp = await self.fetch_bytes(image_url_from_emoji(emoji))
-            image = await self.open_sized(fp, (self.OVERLAY_WIDTH, self.OVERLAY_WIDTH))
-            self.image_cache[emoji] = image
+        if emojis:
+            await gather(*map(self._cache_emoji, emojis))
+
+    async def _cache_emoji(self, emoji: str) -> None:
+        fp = await self.fetch_bytes(image_url_from_emoji(emoji))
+        self.image_cache[emoji] = await self.open_sized(fp, (self.OVERLAY_WIDTH, self.OVERLAY_WIDTH))
 
     async def prepare_static_assets(self, user: AnyUser) -> None:
         if not hasattr(self, 'avatar_image'):
@@ -1460,6 +1479,19 @@ class DiggingState:
             return True
 
         return any((x + dx, y + dy) in self.explored for dx, dy in self.VISIBLE_OFFSETS)
+
+    def get_tile(self, dirt: Item, dirt_index: int, emoji: str | None) -> Image.Image:
+        """Returns the image of an undamaged cell. This is shared, so it must not be modified."""
+        if emoji is None:
+            return self.dirt_images[dirt][dirt_index]
+
+        key = dirt, dirt_index, emoji
+        if key not in self.tile_cache:
+            tile = self.dirt_images[dirt][dirt_index].copy()
+            overlay = self.image_cache[emoji]
+            tile.paste(overlay, (self.OVERLAY_PADDING, self.OVERLAY_PADDING), overlay)
+            self.tile_cache[key] = tile
+        return self.tile_cache[key]
 
     @executor_function
     def _generate_image(self, *, active: bool = True, draw_hp: bool = False) -> BytesIO:
@@ -1484,22 +1516,15 @@ class DiggingState:
                 if active and y >= self.y and not self.is_coordinates_visible(x, y):
                     continue
 
-                base = self.biome.get_layer(y).dirt
                 dirt_index = hash((x, y)) % self.GEN_IMAGES_PER_DIRT
-                image.paste(self.dirt_images[base][dirt_index], (px, py))
-                if cell.emoji is not None:
-                    cell_image = self.image_cache[cell.emoji]
-                    image.paste(cell_image, (px + self.OVERLAY_PADDING, py + self.OVERLAY_PADDING), cell_image)
+                tile = self.get_tile(self.biome.get_layer(y).dirt, dirt_index, cell.emoji)
 
                 if draw_hp and isinstance(cell, ItemCell):
                     alpha = int(255 * max(0.0, cell.hp / cell.max_hp + 0.2))
-                    if alpha > 255:
-                        continue
-
-                    for qx in range(px, px + self.CELL_WIDTH):
-                        for qy in range(py, py + self.CELL_WIDTH):
-                            r, g, b, a = image.getpixel((qx, qy))
-                            image.putpixel((qx, qy), (r, g, b, alpha))
+                    if alpha <= 255:
+                        tile = tile.copy()
+                        tile.putalpha(alpha)
+                image.paste(tile, (px, py))
 
         # Draw the background ONLY if there is space up top
         true_origin = self.Y_OFFSET - max(0, self.y) * self.CELL_WIDTH
@@ -1538,9 +1563,7 @@ class DiggingState:
             width=2,
         )
 
-        image.save(buffer := BytesIO(), format='PNG')
-        buffer.seek(0)
-        return buffer
+        return BytesIO(encode_png(image))
 
     async def generate_image(self, *, active: bool = True, draw_hp: bool = False) -> File:
         """Generates the digging session image."""
