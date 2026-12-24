@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import json
+import logging
 import random
 import secrets
 from abc import ABC, abstractmethod
@@ -71,7 +72,10 @@ if TYPE_CHECKING:
 __all__ = (
     'Database',
     'Migrator',
+    'OpenBet',
 )
+
+log = logging.getLogger(__name__)
 
 
 class InsufficientFunds(BadArgument):
@@ -93,6 +97,10 @@ class InsufficientItems(BadArgument):
 class _Database:
     _internal_pool: asyncpg.Pool
 
+    # Waiting forever for a connection or a query would eventually leave none for anyone else, freezing the entire bot
+    ACQUIRE_TIMEOUT: ClassVar[float] = 30
+    COMMAND_TIMEOUT: ClassVar[float] = 60
+
     def __init__(self, *, loop: asyncio.AbstractEventLoop = None) -> None:
         self.loop: asyncio.AbstractEventLoop = loop or asyncio.get_event_loop()
         self.__connect_task = self.loop.create_task(self._connect())
@@ -107,36 +115,62 @@ class _Database:
             user=DatabaseConfig.user,
             database=DatabaseConfig.name,
             password=DatabaseConfig.password,
+            command_timeout=self.COMMAND_TIMEOUT,
         )
 
         async with self.acquire() as conn:
             migrator = Migrator(conn)
             await migrator.run_migrations()
+            try:
+                await self._refund_open_bets(conn)
+            except Exception:
+                log.exception('Failed to refund bets of games which were interrupted')
+
+    @staticmethod
+    async def _refund_open_bets(conn: asyncpg.Connection) -> None:
+        """Gives back what was bet on games which were still being played when the bot was last stopped."""
+        query = """
+                WITH
+                    interrupted AS (DELETE FROM open_bets RETURNING user_id, amount),
+                    refunds AS (SELECT user_id, SUM(amount)::BIGINT AS amount FROM interrupted GROUP BY user_id)
+                UPDATE users SET wallet = wallet + refunds.amount
+                FROM refunds WHERE users.user_id = refunds.user_id
+                RETURNING users.user_id
+                """
+        if refunded := await conn.fetch(query):
+            log.info('Refunded bets of %s user(s) whose games were interrupted', len(refunded))
 
     @overload
     def acquire(self, *, timeout: float = None) -> Awaitable[asyncpg.Connection]:
         ...
 
     def acquire(self, *, timeout: float = None) -> asyncpg.pool.PoolAcquireContext:
-        return self._internal_pool.acquire(timeout=timeout)
+        return self._internal_pool.acquire(timeout=self.ACQUIRE_TIMEOUT if timeout is None else timeout)
 
     def release(self, conn: asyncpg.Connection, *, timeout: float = None) -> Awaitable[None]:
         return self._internal_pool.release(conn, timeout=timeout)
 
-    def execute(self, query: str, *args: Any, timeout: float = None) -> Awaitable[str]:
-        return self._internal_pool.execute(query, *args, timeout=timeout)
+    # The methods of the pool with the same names would wait for a connection without any timeout
 
-    def executemany(self, query: str, args: Iterable[Any], *, timeout: float = None) -> Awaitable[str]:
-        return self._internal_pool.executemany(query, args, timeout=timeout)
+    async def execute(self, query: str, *args: Any, timeout: float = None) -> str:
+        async with self.acquire() as conn:
+            return await conn.execute(query, *args, timeout=timeout)
 
-    def fetch(self, query: str, *args: Any, timeout: float = None) -> Awaitable[list[asyncpg.Record]]:
-        return self._internal_pool.fetch(query, *args, timeout=timeout)
+    async def executemany(self, query: str, args: Iterable[Any], *, timeout: float = None) -> None:
+        async with self.acquire() as conn:
+            return await conn.executemany(query, args, timeout=timeout)
 
-    def fetchrow(self, query: str, *args: Any, timeout: float = None) -> Awaitable[asyncpg.Record]:
-        return self._internal_pool.fetchrow(query, *args, timeout=timeout)
+    async def fetch(self, query: str, *args: Any, timeout: float = None) -> list[asyncpg.Record]:
+        async with self.acquire() as conn:
+            return await conn.fetch(query, *args, timeout=timeout)
 
-    def fetchval(self, query: str, *args: Any, column: str | int = 0, timeout: float = None) -> Awaitable[Any]:
-        return self._internal_pool.fetchval(query, *args, column=column, timeout=timeout)
+    async def fetchrow(self, query: str, *args: Any, timeout: float = None) -> asyncpg.Record | None:
+        async with self.acquire() as conn:
+            return await conn.fetchrow(query, *args, timeout=timeout)
+
+    async def fetchval(self, query: str, *args: Any, column: str | int = 0, timeout: float = None) -> Any:
+        async with self.acquire() as conn:
+            return await conn.fetchval(query, *args, column=column, timeout=timeout)
 
 
 class Database(_Database):
@@ -165,6 +199,9 @@ class Database(_Database):
         Everything which modifies the same users has to use the yielded connection, or else it will wait forever for
         this transaction to finish. For the same reason, never wait on Discord or a user in here.
         """
+        for record in records:
+            await record.preload()
+
         async with self.acquire() as conn:
             try:
                 async with conn.transaction():
@@ -265,6 +302,17 @@ class InventoryMapping(dict[Item, int]):
         return super().__contains__(item)
 
 
+async def _wait_until_loaded(manager: Any, load: Callable[[], Awaitable[None]]) -> None:
+    """Waits until a manager has loaded, trying again if that failed or was cancelled before.
+
+    Without this, a single failure would prevent the user from using most commands until the bot restarts.
+    """
+    task: asyncio.Task[None] = manager._task
+    if task.done() and (task.cancelled() or task.exception()):
+        manager._task = task = asyncio.create_task(load())
+    await asyncio.shield(task)  # others could be waiting for this too, even if this command is cancelled
+
+
 class InventoryManager:
     def __init__(self, record: UserRecord) -> None:
         self.cached: InventoryMapping = InventoryMapping()
@@ -274,7 +322,7 @@ class InventoryManager:
         self._task: asyncio.Task = record.db.loop.create_task(self.fetch_items())
 
     async def wait(self) -> InventoryManager:
-        await self._task
+        await _wait_until_loaded(self, self.fetch_items)
         return self
 
     async def fetch_items(self, *, connection: asyncpg.Connection | None = None) -> None:
@@ -709,7 +757,7 @@ class NotificationsManager:
         self._task: asyncio.Task = record.db.loop.create_task(self.fetch_notifications())
 
     async def wait(self) -> NotificationsManager:
-        await self._task
+        await _wait_until_loaded(self, self.fetch_notifications)
         return self
 
     async def fetch_notifications(self) -> None:
@@ -793,7 +841,7 @@ class SkillManager:
         self._task: asyncio.Task = record.db.loop.create_task(self.fetch_skills())
 
     async def wait(self) -> SkillManager:
-        await self._task
+        await _wait_until_loaded(self, self.fetch_skills)
         return self
 
     async def fetch_skills(self) -> None:
@@ -883,7 +931,7 @@ class CooldownManager:
         self._task: asyncio.Task = record.db.loop.create_task(self.fetch_cooldowns())
 
     async def wait(self) -> CooldownManager:
-        await self._task
+        await _wait_until_loaded(self, self.fetch_cooldowns)
         return self
 
     def get_cooldown(self, command: Command) -> Literal[False] | float:
@@ -898,7 +946,8 @@ class CooldownManager:
         return False
 
     async def fetch_cooldowns(self) -> None:
-        query = 'SELECT * FROM cooldowns WHERE user_id = $1 AND CURRENT_TIMESTAMP < expires'
+        # This includes cooldowns which are already over, since streaks depend on when they ended
+        query = 'SELECT * FROM cooldowns WHERE user_id = $1'
         records = await self._record.db.fetch(query, self._record.user_id)
 
         self.cached = {
@@ -990,7 +1039,7 @@ class CropManager:
         self._task: asyncio.Task = record.db.loop.create_task(self.fetch_crops())
 
     async def wait(self) -> CropManager:
-        await self._task
+        await _wait_until_loaded(self, self.fetch_crops)
         return self
 
     async def fetch_crops(self) -> None:
@@ -1032,6 +1081,7 @@ class CropManager:
         harvested = defaultdict(int)
 
         await self.wait()
+        await self._record.preload()
 
         async with self._record.db.acquire() as conn:
             valid = 0
@@ -1253,10 +1303,11 @@ class PetManager:
     def __init__(self, record: UserRecord) -> None:
         self._record = record
         self.cached: dict[Pet, PetRecord] = {}
+        self.equip_lock: asyncio.Lock = asyncio.Lock()
         self._task = asyncio.create_task(self.fetch())
 
     async def wait(self) -> Self:
-        await self._task
+        await _wait_until_loaded(self, self.fetch)
         return self
 
     async def fetch(self) -> None:
@@ -1342,10 +1393,10 @@ class AbilityManager:
     def __init__(self, record: UserRecord) -> None:
         self._record = record
         self.cached: dict[Ability, AbilityRecord] = {}
-        self.__fetch_task = asyncio.create_task(self.fetch())
+        self._task = asyncio.create_task(self.fetch())
 
     async def wait(self) -> Self:
-        await self.__fetch_task
+        await _wait_until_loaded(self, self.fetch)
         return self
 
     async def fetch(self) -> None:
@@ -1846,10 +1897,7 @@ class QuestManager:
             await self.get_or_create_active_quest_for_slot(type)
 
     async def wait(self) -> Self:
-        # Don't let a single failure prevent the user from using most commands until the bot restarts
-        if self._task.done() and (self._task.cancelled() or self._task.exception()):
-            self._task = self.record.db.bot.loop.create_task(self.fetch())
-        await self._task
+        await _wait_until_loaded(self, self.fetch)
         return self
 
     async def fetch(self) -> None:
@@ -2244,7 +2292,7 @@ class DiggingDrillsManager:
         return Price(orbs=200 * len(self.cached))
 
     async def wait(self) -> Self:
-        await self._task
+        await _wait_until_loaded(self, self.fetch)
         return self
 
     async def refresh_drill_states(self) -> None:
@@ -2510,10 +2558,11 @@ class DiggingManager:
 
     @property
     def default_biome(self) -> Biome:
-        return get_by_key(Biomes, self._record.data['dig_default_biome'])
+        biome = get_by_key(Biomes, self._record.data['dig_default_biome'])
+        return biome if biome in self.biomes else Biomes.backyard  # only unlocked biomes can be dug in
 
     async def wait(self) -> Self:
-        await self._task
+        await _wait_until_loaded(self, self.fetch)
         return self
 
     async def wait_for_dependencies(self) -> Self:
@@ -2550,6 +2599,62 @@ class DiggingManager:
             for record in records
         }
         await self.add_biome(Biomes.backyard)
+
+        # Drills could previously be placed right after a session ended, which nothing would ever recall
+        for drill in list(self.drills.cached.values()):
+            if drill.state.is_drilling and not (drill.current_biome and drill.current_biome.is_active):
+                await drill.recharge()
+
+
+class OpenBet:
+    """Coins which were taken from a user for a game that hasn't ended yet.
+
+    These are stored until the bet is settled, so that they can be given back if the bot stops in the meantime.
+    """
+
+    def __init__(self, record: UserRecord, bet_id: int, amount: int) -> None:
+        self.record: UserRecord = record
+        self.id: int = bet_id
+        self.amount: int = amount
+        self.settled: bool = False
+
+    async def settle(self, payout: int = 0, *, next_bet: int = 0) -> OpenBet | None:
+        """Ends the bet and pays out the given amount of coins. This can only be done once.
+
+        If ``next_bet`` is set, then that amount is taken for another bet at the same time, which is returned.
+        """
+        if self.settled:
+            raise RuntimeError(f'bet {self.id} was already settled')
+        self.settled = True
+
+        reopened = None
+        try:
+            async with self.record.db.transaction(self.record) as conn:
+                if not await conn.fetchval('DELETE FROM open_bets WHERE id = $1 RETURNING TRUE', self.id):
+                    raise RuntimeError(f'bet {self.id} was already settled or refunded')
+                if payout != next_bet:
+                    await self.record.add(wallet=payout - next_bet, connection=conn)
+                if next_bet:
+                    query = 'INSERT INTO open_bets (user_id, amount) VALUES ($1, $2) RETURNING id'
+                    reopened = await conn.fetchval(query, self.record.user_id, next_bet)
+        except BaseException:
+            self.settled = False
+            raise
+        return OpenBet(self.record, reopened, next_bet) if next_bet else None
+
+    async def raise_by(self, amount: int) -> bool:
+        """Takes more coins for the same bet. Returns ``False`` without taking them if it was already settled."""
+        async with self.record.db.transaction(self.record) as conn:
+            query = 'UPDATE open_bets SET amount = amount + $2 WHERE id = $1 RETURNING TRUE'
+            if not await conn.fetchval(query, self.id, amount):
+                return False
+            await self.record.add(wallet=-amount, connection=conn)
+        self.amount += amount
+        return True
+
+    async def set_refund(self, amount: int) -> None:
+        """Changes how much is given back if the bot stops, e.g. because some of it was already lost."""
+        await self.record.db.execute('UPDATE open_bets SET amount = $2 WHERE id = $1', self.id, amount)
 
 
 class UserPremiumType(IntEnum):
@@ -2653,6 +2758,29 @@ class UserRecord(BaseRecord):
 
         await self.pet_manager.wait()  # required for multipliers
         return self
+
+    async def preload(self) -> Self:
+        """Loads everything which could be needed for giving or taking something.
+
+        Do this before acquiring a connection. Loading requires a connection as well, so if enough users did that while
+        already holding one, then all of them would wait for each other.
+        """
+        await self.inventory_manager.wait()
+        await self.notifications_manager.wait()
+        await self.pet_manager.wait()
+        try:
+            await self.quest_manager.wait()
+        except Exception:  # most things work without quests
+            log.exception('Failed to load quests of user %s', self.user_id)
+        return self
+
+    async def place_bet(self, amount: int) -> OpenBet:
+        """Takes a bet for a game which will end later. It is given back if the bot stops before that."""
+        async with self.db.transaction(self) as conn:
+            await self.add(wallet=-amount, connection=conn)
+            query = 'INSERT INTO open_bets (user_id, amount) VALUES ($1, $2) RETURNING id'
+            bet_id = await conn.fetchval(query, self.user_id, amount)
+        return OpenBet(self, bet_id, amount)
 
     async def reload(self, *, connection: asyncpg.Connection) -> None:
         """Replaces cached coins and items with what is actually stored in the database."""
@@ -3106,7 +3234,8 @@ class UserRecord(BaseRecord):
 
     @property
     def alcohol_expiry(self) -> datetime.datetime | None:
-        if self.last_alcohol_usage is None:
+        removed_at = self.data.get('alcohol_removed_at')
+        if self.last_alcohol_usage is None or removed_at and removed_at >= self.last_alcohol_usage:
             return None
 
         elapsed = discord.utils.utcnow() - self.last_alcohol_usage

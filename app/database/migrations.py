@@ -81,7 +81,8 @@ class Migrator:
                 if debug:
                     print(f'Migrating {file}...')
                 try:
-                    await self._connection.execute(open('./migrations/' + file).read())
+                    # This may take much longer than any other query, e.g. for indexes on large tables
+                    await self._connection.execute(open('./migrations/' + file).read(), timeout=3600)
                 except Exception as exc:
                     print(f'Error when trying to migrate {file}: {exc}')
                 else:

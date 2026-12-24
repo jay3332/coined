@@ -17,7 +17,7 @@ from config import Colors, Emojis
 
 if TYPE_CHECKING:
     from app.core import Context
-    from app.database import UserRecord
+    from app.database import OpenBet, UserRecord
     from app.util.types import TypedInteraction
 
 log = logging.getLogger(__name__)
@@ -48,10 +48,11 @@ def multiplier_at(elapsed: float) -> float:
 class CrashPlayer:
     """Someone who has already paid their bet."""
 
-    def __init__(self, user: discord.abc.User, record: UserRecord, *, bet: int, auto: float | None = None) -> None:
+    def __init__(self, user: discord.abc.User, record: UserRecord, *, bet: OpenBet, auto: float | None = None) -> None:
         self.user: discord.abc.User = user
         self.record: UserRecord = record
-        self.bet: int = bet
+        self.open_bet: OpenBet = bet
+        self.bet: int = bet.amount
         self.auto: float | None = auto
         self.cashed_out_at: float | None = None
 
@@ -86,7 +87,7 @@ class JoinCrashModal(discord.ui.Modal, title='Join Crash'):
 class CrashView(UserView):
     """A round of Crash. The view belongs to the host, but anyone may join it."""
 
-    def __init__(self, ctx: Context, record: UserRecord, *, bet: int, auto: float | None = None) -> None:
+    def __init__(self, ctx: Context, record: UserRecord, *, bet: OpenBet, auto: float | None = None) -> None:
         super().__init__(ctx.author, timeout=None)  # the round always ends by itself
         self.ctx: Context = ctx
         self.host: discord.abc.User = ctx.author
@@ -158,11 +159,11 @@ class CrashView(UserView):
             bet = CasinoBet().parse(record, raw_bet, command='crash')
             auto = CashOutMultiplier.parse(raw_auto) if raw_auto.strip() else None
 
-            await record.add(wallet=-bet)
+            open_bet = await record.place_bet(bet)
             if started := self.start_event.is_set():  # the round started while they were paying
-                await record.add(wallet=bet)
+                await open_bet.settle(bet)
             else:
-                self.players[user] = CrashPlayer(user, record, bet=bet, auto=auto)
+                self.players[user] = CrashPlayer(user, record, bet=open_bet, auto=auto)
         finally:
             self._joining.discard(user)
 
@@ -201,7 +202,7 @@ class CrashView(UserView):
             self.settled_event.set()
 
         try:
-            await player.record.add(wallet=player.payout)
+            await player.open_bet.settle(player.payout)
         except Exception:
             log.error('Failed to pay %s coins from crash to user %s', player.payout, player.user.id)
             raise
@@ -231,7 +232,7 @@ class CrashView(UserView):
             await self._run()
         except BaseException:
             for player in self.players.values():
-                if player.cashed_out_at is None:
+                if player.cashed_out_at is None and not player.open_bet.settled:
                     await self.cash_out(player, 1.0)
             raise
         finally:
@@ -262,6 +263,9 @@ class CrashView(UserView):
         self.stop()
         self.cash_out_button.disabled = True
 
+        for player in self.players.values():
+            if player.cashed_out_at is None:
+                await player.open_bet.settle()
         for player in self.players.values():
             await _handle_quests(self.ctx, player.record, bet=player.bet, profit=max(0, player.profit))
         await self._edit(embed=self.build_embed(self.crash_point, finished=True), view=self)

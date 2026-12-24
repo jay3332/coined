@@ -64,9 +64,14 @@ class Event:
     async def __call__(self, ctx: Context) -> EventResults:
         results = await self._callback(_EVENTS_INSTANCE, ctx, self)
 
+        records = [await ctx.db.get_user_record(user_id) for user_id in results.participants]
+        for record in records:
+            await record.preload()
+
         async with ctx.db.acquire() as conn:
-            for user_id in results.participants:
-                quests = await ctx.db.get_user_record(user_id, fetch=False).quest_manager.wait()
+            for record in records:
+                user_id = record.user_id
+                quests = await record.quest_manager.wait()
 
                 if entry := quests.get_active_quest(QuestTemplates.event_participant):
                     await entry.add_progress(1, connection=conn)
@@ -159,6 +164,9 @@ class Events:
             f'{i}. {text}' for i, (text, _) in enumerate(nlargest(3, attacks, key=lambda x: x[1] or 0), start=1)
         )
         profits = {}
+
+        for user in damage_mapping:
+            await view.records[user].preload()
 
         async with ctx.db.acquire() as conn:  # TODO: artifacts
             for user, hp in damage_mapping.items():

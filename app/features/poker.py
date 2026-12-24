@@ -13,7 +13,7 @@ import discord
 from discord.utils import format_dt
 
 from app.core import Context
-from app.database import InsufficientFunds
+from app.database import InsufficientFunds, OpenBet
 from app.extensions.casino import Card, CardRank, Deck, _handle_quests
 from app.util.converters import get_amount, NotEnough, NotAnInteger, PastMinimum
 from app.util.types import TypedInteraction
@@ -384,7 +384,7 @@ class PokerEphemeralView(discord.ui.View):
 
 
 class Poker(discord.ui.View):
-    def __init__(self, ctx: Context, *, buy_in: int, small_blind: int, big_blind: int) -> None:
+    def __init__(self, ctx: Context, bet: OpenBet, *, buy_in: int, small_blind: int, big_blind: int) -> None:
         # Inactivity is handled by _reset_timer, as what happens depends on the state of the game
         super().__init__(timeout=None)
 
@@ -400,6 +400,8 @@ class Poker(discord.ui.View):
         self.community_cards: list[Card] = []
         # Everyone in the queue has already paid the buy-in
         self.queue: dict[discord.User, TypedInteraction | None] = {ctx.author: None}
+        # What everyone at the table is refunded if the bot stops, which is what they had at the start of the hand
+        self._open_bets: dict[discord.User, OpenBet] = {ctx.author: bet}
         self._joining: set[discord.User] = set()  # seats reserved for users who are currently paying
         self._last_interactions: dict[discord.User, TypedInteraction] = {}
         self.deck: Deck = Deck()
@@ -609,6 +611,7 @@ class Poker(discord.ui.View):
 
         self.winners = winners
         self.show_hands()
+        self._save_chips()
 
     async def refresh_card_views(self) -> None:
         for state in self.players.copy():
@@ -849,14 +852,15 @@ class Poker(discord.ui.View):
                     ephemeral=True,
                 )
 
-            await record.add(wallet=-self.buy_in)
+            bet = await record.place_bet(self.buy_in)
             if not self.is_finished():
+                self._open_bets[interaction.user] = bet
                 self.queue[interaction.user] = interaction
         finally:
             self._joining.discard(interaction.user)
 
         if self.is_finished():
-            await self._pay(interaction.user, self.buy_in)
+            await bet.settle(self.buy_in)
             return await interaction.response.send_message('This poker game has already ended.', ephemeral=True)
 
         self._ensure_host()
@@ -870,13 +874,43 @@ class Poker(discord.ui.View):
         else:
             await interaction.response.send_message(f'{message}\n-# You will play next round.', ephemeral=True)
 
-    async def _pay(self, user: discord.User, amount: int) -> None:
+    async def _pay(self, user: discord.User, amount: int, *, rejoin: bool = False) -> None:
+        """Pays out someone who leaves the table. If rejoin is set, then they pay the buy-in again at the same time."""
+        bet = self._open_bets.pop(user, None)
+        if bet is None:  # they already left, but some of their chips were returned because the hand was cancelled
+            if amount:
+                await self.ctx.db.get_user_record(user.id, fetch=False).add(wallet=amount)
+            return
+
         try:
-            await self.ctx.db.get_user_record(user.id, fetch=False).add(wallet=amount)
+            next_bet = await bet.settle(amount, next_bet=self.buy_in if rejoin else 0)
+        except InsufficientFunds:
+            self._open_bets[user] = bet  # they can still be paid without rejoining
+            raise
         except Exception:
             # These coins were already taken off the table, so at least make it possible to restore them
             log.error('Failed to pay %s coins from poker to user %s', amount, user.id)
             raise
+        if next_bet:
+            self._open_bets[user] = next_bet
+
+    def _save_chips(self) -> None:
+        """Updates what everyone is refunded if the bot stops. This is done after every hand."""
+        for player in self.players:
+            if player.requested_leave or not (bet := self._open_bets.get(player.user)):
+                continue
+            if player.remaining:
+                self._create_task(self._save_bet(bet.set_refund(player.remaining)))
+            else:
+                del self._open_bets[player.user]
+                self._create_task(self._save_bet(bet.settle()))
+
+    @staticmethod
+    async def _save_bet(coro: Coroutine[Any, Any, Any]) -> None:
+        try:
+            await coro
+        except Exception as exc:  # this only matters if the bot stops
+            log.exception('Failed to save poker chips', exc_info=exc)
 
     async def cash_out(self, state: PokerState, *, auto_join: bool = False) -> discord.Embed:
         """Moves all chips of a player back to their wallet, which removes them from the table.
@@ -888,13 +922,10 @@ class Poker(discord.ui.View):
         amount, state.remaining = state.remaining, 0
         state.requested_leave = True
 
-        if auto_join and amount >= self.buy_in:
-            self.queue[state.user] = state.interaction
-            await self._pay(state.user, amount - self.buy_in)
-        elif auto_join:
+        if auto_join:
             self._joining.add(state.user)
             try:
-                await record.add(wallet=amount - self.buy_in)
+                await self._pay(state.user, amount, rejoin=True)
                 if self.is_finished():
                     auto_join = False
                     await self._pay(state.user, self.buy_in)

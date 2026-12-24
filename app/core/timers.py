@@ -3,7 +3,8 @@ from __future__ import annotations
 import asyncio
 import datetime
 import json
-from asyncpg import PostgresConnectionError, Record
+import logging
+from asyncpg import Record
 from dataclasses import dataclass
 from typing import (
     Any,
@@ -19,7 +20,6 @@ from typing import (
     TypeVar,
 )
 
-import discord
 from discord.utils import format_dt, utcnow
 
 if TYPE_CHECKING:
@@ -28,6 +28,8 @@ if TYPE_CHECKING:
 
     P = ParamSpec('P')
     TimerT = TypeVar('TimerT', bound='Timer')
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -84,6 +86,7 @@ class TimerManager:
 
     SHORT_TIMER_THRESHOLD: ClassVar[int] = 30  # highest time in seconds of when to just use asyncio.sleep
     MAX_DAYS: ClassVar[int] = 40
+    RETRY_DELAY: ClassVar[int] = 5  # seconds
 
     def __init__(self, bot: Bot) -> None:
         self.bot: Bot = bot
@@ -183,8 +186,11 @@ class TimerManager:
         self.__event.clear()
         self._current = None
 
-        await self.__event.wait()
-        return await self.next_timer(max_days=max_days)
+        while True:
+            await self.__event.wait()
+            if timer := await self.next_timer(max_days=max_days):
+                return timer
+            self.__event.clear()  # it was already ended
 
     async def _start_dispatch(self) -> None:
         await self.db.wait()
@@ -201,12 +207,13 @@ class TimerManager:
 
     async def start(self) -> None:
         """Starts waiting and dispatching timers."""
-        try:
-            await self._start_dispatch()
-        except asyncio.CancelledError:
-            raise
-        except (OSError, discord.ConnectionClosed, PostgresConnectionError):
-            self.reset_task()
+        while not self.bot.is_closed():
+            # Nothing else would ever restart this, so any error (e.g. because the database is restarting) is temporary
+            try:
+                await self._start_dispatch()
+            except Exception:
+                log.exception('Failed to dispatch timers, trying again in %s seconds', self.RETRY_DELAY)
+                await asyncio.sleep(self.RETRY_DELAY)
 
     async def start_short_timer(self, seconds: float, timer: Timer) -> None:
         """Simply sleeps until the timer expires."""

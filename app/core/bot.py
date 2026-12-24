@@ -335,6 +335,7 @@ class Bot(commands.Bot):
         await self.tree.set_translator(Translator(self))
         await self.tree.fetch_commands()  # populate cache
         self.backup.start()
+        self.delete_old_graph_data.start()
 
     async def get_context(
         self,
@@ -411,8 +412,9 @@ class Bot(commands.Bot):
             if guild is None:
                 continue
 
-            humans = sum(not member.bot for member in guild.members)
-            self.partnership_weights[partner['invite']] = humans + partner.get('adjustment', 0)
+            # guild.members is mostly empty without the members intent. Choosing a partner fails if all weights are 0.
+            weight = (guild.member_count or 0) + partner.get('adjustment', 0)
+            self.partnership_weights[partner['invite']] = max(1, weight)
 
     def add_alert(self, user_id: int, alert: dict[str, Any]) -> None:
         self.alerts[user_id].append(alert)
@@ -421,6 +423,18 @@ class Bot(commands.Bot):
     async def update_partner_weights(self) -> None:
         await self.wait_until_ready()
         self._update_partner_weights()
+
+    @tasks.loop(hours=1)
+    async def delete_old_graph_data(self) -> None:
+        # Any error raised in a task loop stops the loop
+        try:
+            await self.db.wait()
+            await self.db.execute(
+                "DELETE FROM user_coins_graph_data WHERE timestamp < CURRENT_TIMESTAMP - INTERVAL '2 weeks'",
+                timeout=600,
+            )
+        except Exception:
+            log.exception('Failed to delete old graph data')
 
     # Run backup every 2 hours
     @tasks.loop(time=EVERY_TWO_HOURS)

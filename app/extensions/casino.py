@@ -29,7 +29,7 @@ from app.util.views import FollowUpButton, UserView
 from config import Colors, Emojis
 
 if TYPE_CHECKING:
-    from app.database import UserRecord
+    from app.database import OpenBet, UserRecord
 
 CardT = TypeVar('CardT', bound='Card')
 
@@ -38,6 +38,7 @@ class CasinoGameView(UserView):
     """A game which has already been paid for, and pays out when it ends.
 
     ``stop`` must be called before anything is awaited when the game ends, so that it can only end once.
+    The bet has to be settled even if nothing is paid out, or else it will be given back when the bot restarts.
     """
 
     busy: bool = False
@@ -130,7 +131,7 @@ class ScratchView(CasinoGameView):
     if TYPE_CHECKING:
         cells: list[list[ScratchCell]]
 
-    def __init__(self, ctx: Context, bet: int) -> None:
+    def __init__(self, ctx: Context, bet: OpenBet) -> None:
         super().__init__(ctx.author, timeout=120)
         self.fill_cells()
         self.update_buttons()
@@ -139,7 +140,8 @@ class ScratchView(CasinoGameView):
 
         self.scratches: int = 5
         self.multiplier: float = 0
-        self.bet: int = bet
+        self.open_bet: OpenBet = bet
+        self.bet: int = bet.amount
         self.description: list[str] = []
 
         self.embed = embed = discord.Embed(color=Colors.primary, timestamp=ctx.now)
@@ -215,6 +217,7 @@ class ScratchView(CasinoGameView):
         self.embed.clear_fields()
 
         if not self.multiplier:
+            await self.open_bet.settle()
             self.embed.colour = Colors.error
             self.embed.add_field(
                 name='You got nothing!',
@@ -225,7 +228,7 @@ class ScratchView(CasinoGameView):
 
         gain = round(self.bet * self.multiplier)
         profit = gain - self.bet
-        await self.record.add(wallet=gain)
+        await self.open_bet.settle(gain)
         await _handle_quests(self.ctx, self.record, bet=self.bet, profit=profit)
 
         self.embed.colour = Colors.success if profit > 0 else Colors.warning
@@ -397,12 +400,13 @@ class BlackjackHand(NamedTuple):
 class Blackjack(CasinoGameView):
     """Implements a game of Blackjack. The bet should already be taken from the player."""
 
-    def __init__(self, ctx: Context, *, bet: int, record: UserRecord) -> None:
+    def __init__(self, ctx: Context, *, bet: OpenBet, record: UserRecord) -> None:
         super().__init__(ctx.author, timeout=60)
 
         self.ctx = ctx
         self.record = record
-        self.bet = bet
+        self.open_bet: OpenBet = bet
+        self.bet: int = bet.amount
         self._embed = discord.Embed(color=Colors.secondary, timestamp=ctx.now).set_author(
             name=f'{ctx.author}: Blackjack Game', icon_url=ctx.author.avatar,
         )
@@ -415,7 +419,7 @@ class Blackjack(CasinoGameView):
         self.dealer: BlackjackHand = BlackjackHand(self.deck.draw_many(2))
         self.doubled_down: bool = False
 
-        if record.wallet < bet:
+        if record.wallet < self.bet:
             self.double_down.disabled = True
 
     def make_embed(self) -> discord.Embed:
@@ -437,6 +441,7 @@ class Blackjack(CasinoGameView):
 
     async def handle_lose(self, message: str) -> discord.Embed:
         self.stop()
+        await self.open_bet.settle()
         embed = self.make_embed()
         embed.colour = Colors.error
         await _handle_quests(self.ctx, self.record, bet=self.bet)
@@ -461,7 +466,7 @@ class Blackjack(CasinoGameView):
         adjustment, adjusted_text = Casino.adjust_multiplier(self.record, modification=0.6)
         multiplier += adjustment
         profit = round(self.bet * multiplier)
-        await self.record.add(wallet=self.bet + profit)
+        await self.open_bet.settle(self.bet + profit)
         await _handle_quests(self.ctx, self.record, bet=self.bet, profit=profit)
 
         embed = self.make_embed()
@@ -483,7 +488,7 @@ class Blackjack(CasinoGameView):
 
     async def handle_tie(self, message: str) -> discord.Embed:
         self.stop()
-        await self.record.add(wallet=self.bet)
+        await self.open_bet.settle(self.bet)
         embed = self.make_embed()
         embed.colour = Colors.warning
         embed.add_field(
@@ -540,12 +545,13 @@ class Blackjack(CasinoGameView):
         # Nothing else may be played while the extra bet is being taken
         self.busy = True
         try:
-            await self.record.add(wallet=-self.bet)
+            raised = await self.open_bet.raise_by(self.bet)
         finally:
             self.busy = False
 
         if self.is_finished():  # Timed out in the meantime
-            await self.record.add(wallet=self.bet)
+            if raised:
+                await self.record.add(wallet=self.bet)
             return await interaction.response.defer()
 
         self.bet *= 2
@@ -669,6 +675,7 @@ class MinesSkullButton(discord.ui.Button['MinesView']):
         view.lost = True
         view.stop()
         view.reveal_all()
+        await view.open_bet.settle()
 
         embed = view.base_embed
         embed.description = ''
@@ -687,11 +694,12 @@ class MinesView(CasinoGameView):
 
     HOUSE_EDGE = 0.02
 
-    def __init__(self, ctx: Context, record: UserRecord, *, bet: int, size: int = 4, mines: int = 1) -> None:
+    def __init__(self, ctx: Context, record: UserRecord, *, bet: OpenBet, size: int = 4, mines: int = 1) -> None:
         super().__init__(ctx.author, timeout=300)
         self.ctx: Context = ctx
         self.record: UserRecord = record
-        self.bet: int = bet
+        self.open_bet: OpenBet = bet
+        self.bet: int = bet.amount
         self.gems: int = 0
         self.mines: int = mines
         self.size: int = size
@@ -726,7 +734,7 @@ class MinesView(CasinoGameView):
         if self.lost:
             raise RuntimeError('should never have gotten here')
 
-        await self.record.add(wallet=round(self.bet * self.multiplier))
+        await self.open_bet.settle(round(self.bet * self.multiplier))
         await _handle_quests(self.ctx, self.record, bet=self.bet, profit=self.prospective_profit)
 
         expansion = (
@@ -744,6 +752,7 @@ class MinesView(CasinoGameView):
             embed.description = 'You ran out of time, so your gems were cashed out.'
             return embed
 
+        await self.open_bet.settle()
         self.reveal_all()
         embed = self.base_embed
         embed.description = ''
@@ -829,7 +838,7 @@ async def _handle_quests(ctx: Context, record: UserRecord, *, bet: int, profit: 
 
 
 async def _send_game(
-    ctx: Context, record: UserRecord, bet: int, *payload: Any, view: CasinoGameView | None = None,
+    ctx: Context, bet: OpenBet, *payload: Any, view: CasinoGameView | None = None,
 ) -> None:
     """Sends the first message of a game which was already paid for, giving the bet back if that fails.
 
@@ -842,7 +851,7 @@ async def _send_game(
             if view.is_finished():
                 raise
             view.stop()
-        await record.add(wallet=bet)
+        await bet.settle(bet.amount)
         raise
 
 
@@ -880,14 +889,13 @@ class Casino(Cog):
     async def roll(self, ctx: Context, *, bet: CasinoBet()) -> Any:
         """You and I each will roll a pair of dice. The one with the higher sum wins!"""
         record = await ctx.db.get_user_record(ctx.author.id)
-        await record.add(wallet=-bet)
+        open_bet = await record.place_bet(bet)
 
-        await _send_game(ctx, record, bet, f'{Emojis.loading} Rolling...')
+        await _send_game(ctx, open_bet, f'{Emojis.loading} Rolling...')
         await asyncio.sleep(random.uniform(2, 4))
 
-        async with ctx.db.acquire() as conn:
-            await record.add_random_exp(10, 15, chance=0.5, ctx=ctx, connection=conn)
-            await record.add_random_bank_space(10, 15, chance=0.5, connection=conn)
+        await record.add_random_exp(10, 15, chance=0.5, ctx=ctx)
+        await record.add_random_bank_space(10, 15, chance=0.5)
 
         their_dice = random.choices(range(1, 7), k=2)
         my_dice = random.randint(2, 6), random.randint(1, 6)
@@ -905,7 +913,7 @@ class Casino(Cog):
             multiplier += adjustment
 
             profit = round(bet * multiplier)
-            await record.add(wallet=bet + profit)
+            await open_bet.settle(bet + profit)
             await _handle_quests(ctx, record, bet=bet, profit=profit)
 
             embed.colour = Colors.success
@@ -917,13 +925,14 @@ class Casino(Cog):
             """))
 
         elif their_sum == my_sum:
-            await record.add(wallet=bet)
+            await open_bet.settle(bet)
 
             embed.colour = Colors.warning
             embed.set_author(name='Tie!', icon_url=ctx.author.display_avatar)
             embed.add_field(name='**We tied!**', value='You get absolutely nothing, try again next time.', inline=False)
 
         else:
+            await open_bet.settle()
             await _handle_quests(ctx, record, bet=bet)
 
             embed.colour = Colors.error
@@ -947,12 +956,12 @@ class Casino(Cog):
     async def slots(self, ctx: Context, *, bet: CasinoBet()) -> CommandResponse:
         """Spin the slot machine and earn coins for matching symbols!"""
         record = await ctx.db.get_user_record(ctx.author.id)
-        await record.add(wallet=-bet)
+        open_bet = await record.place_bet(bet)
 
         embed = discord.Embed(color=Colors.warning, timestamp=ctx.now)
         embed.set_author(name=f'{ctx.author.display_name}\'s Slot Machine', icon_url=ctx.author.display_avatar)
         embed.description = f'# **\xbb** {" ".join(random.sample(SLOTS_SPINNING_EMOJIS, k=3))} **\xab**'
-        await _send_game(ctx, record, bet, embed)
+        await _send_game(ctx, open_bet, embed)
 
         slots = [first, second, third] = random.choices(list(SlotsCell), k=3)
         if first is second is third:
@@ -981,7 +990,7 @@ class Casino(Cog):
             adjustment, adjusted_text = self.adjust_multiplier(record)
             multiplier += adjustment
             profit = round(bet * multiplier)
-            await record.add(wallet=profit + bet)
+            await open_bet.settle(profit + bet)
 
             embed.add_field(name=field, value=dedent(f"""
                 You won {Emojis.coin} **{profit:,}**!
@@ -989,6 +998,7 @@ class Casino(Cog):
                 You now have {Emojis.coin} **{record.wallet:,}**.
             """))
         else:
+            await open_bet.settle()
             embed.add_field(
                 name=field,
                 value=f'You lost {Emojis.coin} **{bet:,}**.\nYou now have {Emojis.coin} **{record.wallet:,}**.',
@@ -1007,10 +1017,10 @@ class Casino(Cog):
     async def scratch(self, ctx: Context, *, bet: CasinoBet(500)) -> Any:
         """Scratch a scratch-off ticket and hope for profit."""
         record = await ctx.db.get_user_record(ctx.author.id)
-        await record.add(wallet=-bet)
+        open_bet = await record.place_bet(bet)
 
-        view = ScratchView(ctx, bet)
-        await _send_game(ctx, record, bet, view.embed, view=view)
+        view = ScratchView(ctx, open_bet)
+        await _send_game(ctx, open_bet, view.embed, view=view)
         if await view.wait():
             await view.finish_timeout()
             yield view.embed, view, EDIT
@@ -1025,9 +1035,9 @@ class Casino(Cog):
     async def blackjack(self, ctx: Context, *, bet: CasinoBet(500)) -> Any:
         """Bet your coins in a game of Blackjack."""
         record = await ctx.db.get_user_record(ctx.author.id)
-        await record.add(wallet=-bet)
+        open_bet = await record.place_bet(bet)
 
-        game = Blackjack(ctx, bet=bet, record=record)
+        game = Blackjack(ctx, bet=open_bet, record=record)
         # Check for blackjack
         if game.player.natural:
             if game.dealer.natural:
@@ -1039,7 +1049,7 @@ class Casino(Cog):
             yield await game.handle_lose('Dealer got blackjack!'), REPLY
             return
 
-        await _send_game(ctx, record, bet, game.make_embed(), view=game)
+        await _send_game(ctx, open_bet, game.make_embed(), view=game)
         if await game.wait():
             yield await game.handle_lose('You ran out of time!'), {'view': None}, EDIT
 
@@ -1072,10 +1082,10 @@ class Casino(Cog):
             return
 
         record = await ctx.db.get_user_record(ctx.author.id)
-        await record.add(wallet=-bet)
+        open_bet = await record.place_bet(bet)
 
-        game = MinesView(ctx, record, bet=bet, size=flags.size, mines=flags.mines)
-        await _send_game(ctx, record, bet, game.base_embed, view=game)
+        game = MinesView(ctx, record, bet=open_bet, size=flags.size, mines=flags.mines)
+        await _send_game(ctx, open_bet, game.base_embed, view=game)
         if await game.wait():
             yield await game.handle_timeout(), game, EDIT
 
@@ -1115,8 +1125,7 @@ class Casino(Cog):
             return
 
         record = await ctx.db.get_user_record(ctx.author.id)
-        await record.add(wallet=-buy_in)
-        game = Poker(ctx, buy_in=buy_in, small_blind=s, big_blind=b)
+        game = Poker(ctx, await record.place_bet(buy_in), buy_in=buy_in, small_blind=s, big_blind=b)
         try:
             game.message = await process_message(ctx, (game.pregame_embed, game, REPLY))
         except Exception:
@@ -1155,9 +1164,9 @@ class Casino(Cog):
         from app.features.crash import CrashView
 
         record = await ctx.db.get_user_record(ctx.author.id)
-        await record.add(wallet=-bet)
+        open_bet = await record.place_bet(bet)
 
-        game = CrashView(ctx, record, bet=bet, auto=auto)
+        game = CrashView(ctx, record, bet=open_bet, auto=auto)
         try:
             game.message = await process_message(ctx, (game.build_embed(), game, REPLY))
             if game.message is None:  # responses to interactions don't return the message
@@ -1165,7 +1174,7 @@ class Casino(Cog):
         except BaseException:
             game.stop()
             game.start_event.set()  # nobody can join anymore
-            await record.add(wallet=bet)
+            await open_bet.settle(bet)
             raise
         await game.run()
 
