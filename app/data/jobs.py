@@ -7,6 +7,7 @@ import operator
 import random
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
 from typing import Any, Callable, Final, NamedTuple, TypeAlias, TYPE_CHECKING
 
 import discord
@@ -457,6 +458,11 @@ class SlidingGameButton(discord.ui.Button['SlidingGame']):
         self.disabled = not has_empty_neighbor
 
     async def callback(self, interaction: TypedInteraction) -> None:
+        # When clicking quickly, this could be from before the last move. Moving a tile which isn't next to the empty
+        # cell anymore would make the board unsolvable.
+        if self.disabled:
+            return await interaction.response.edit_message(view=self.host)
+
         board = self.host.board
         empty_index = board.index(None)
         board[self.index], board[empty_index] = board[empty_index], board[self.index]
@@ -473,37 +479,61 @@ class SlidingGameButton(discord.ui.Button['SlidingGame']):
         await interaction.response.edit_message(view=self.host)
 
 
+@lru_cache
+def _get_sliding_boards(width: int, height: int, min_moves: int, max_moves: int) -> list[tuple[int | None, ...]]:
+    """Returns all boards for which the quickest solution takes between min_moves and max_moves moves."""
+    goal = (*range(1, width * height), None)
+    seen = {goal}
+    current = [goal]
+    boards = []
+
+    # Moves can be undone, so everything that is reachable from the solution can also be solved in as many moves
+    for moves in range(1, max_moves + 1):
+        reached = []
+        for board in current:
+            empty_index = board.index(None)
+            row, column = divmod(empty_index, width)
+            for y, x in ((row - 1, column), (row + 1, column), (row, column - 1), (row, column + 1)):
+                if not (0 <= y < height and 0 <= x < width):
+                    continue
+                new = list(board)
+                new[empty_index], new[y * width + x] = new[y * width + x], None
+                if (new := tuple(new)) not in seen:
+                    seen.add(new)
+                    reached.append(new)
+        current = reached
+        if moves >= min_moves:
+            boards.extend(reached)
+
+    return boards
+
+
 class SlidingGame(UserView):
-    def __init__(self, ctx: Context, *, width: int = 3, height: int = 3, easy: bool = False) -> None:
-        super().__init__(ctx.author, timeout=60)
+    TIME_LIMIT: Final[int] = 120  # seconds
+
+    # How many moves the quickest solution takes. Finding it isn't easy, so expect about twice as many in practice,
+    # which leaves around 5 seconds for each move.
+    MIN_MOVES: Final[int] = 8
+    MAX_MOVES: Final[int] = 12
+
+    def __init__(self, ctx: Context, *, width: int = 3, height: int = 3) -> None:
+        super().__init__(ctx.author, timeout=self.TIME_LIMIT)
         self.ctx = ctx
         self._width = width
         self.winner: bool = False
 
-        self.board: list[int | None] = list(range(1, width * height))
-        self.board.append(None)
-        self.goal: list[int | None] = self.board.copy()
-        while self.board == self.goal:
-            random.shuffle(self.board)
-
-        assert not easy or width == height == 3, 'easy mode only works with 3x3 boards'
-        # swap some cells to their optimal positions
-        if easy:
-            self.swap(0, 1)
-            self.swap(1, 3)
-            self.swap(4, 2)
+        self.goal: list[int | None] = [*range(1, width * height), None]
+        self.board: list[int | None] = list(
+            random.choice(_get_sliding_boards(width, height, self.MIN_MOVES, self.MAX_MOVES)),
+        )
 
         for i in range(width * height):
             self.add_item(SlidingGameButton(self, index=i, row=i // width))
 
-    def swap(self, index: int, value: int) -> None:
-        idx = self.board.index(value)
-        self.board[index], self.board[idx] = value, self.board[index]
-
 
 @minigame('Sliding Game', multiplier=1.5)
 async def sliding_game(ctx: Context, embed: discord.Embed, _job: Job) -> discord.Message:
-    game = SlidingGame(ctx, easy=True)
+    game = SlidingGame(ctx)
     embed.add_field(
         name='Sliding Game',
         value=(
@@ -514,7 +544,7 @@ async def sliding_game(ctx: Context, embed: discord.Embed, _job: Job) -> discord
 
     message = await ctx.maybe_edit(embed=embed, view=game)
     try:
-        await asyncio.wait_for(game.wait(), timeout=120)
+        await asyncio.wait_for(game.wait(), timeout=game.TIME_LIMIT)
     except asyncio.TimeoutError:
         game.winner = False
         game.stop()
