@@ -8,7 +8,7 @@ import secrets
 from abc import ABC, abstractmethod
 from collections import defaultdict, deque
 from dataclasses import dataclass
-from enum import IntEnum
+from enum import IntEnum, StrEnum
 from string import ascii_letters
 from typing import Any, Awaitable, Callable, Generator, Iterable, Literal, NamedTuple, Protocol, overload, TYPE_CHECKING
 
@@ -548,6 +548,53 @@ class NotificationData:
                     bot._changelogs[self.changelog_path] = fp.read()  # type: ignore
 
             return bot._changelogs[self.changelog_path]  # type: ignore
+
+    class WordTrapSprung(NamedTuple):
+        user_id: int  # the other player
+        guild_name: str
+        word: str
+        coins: int
+        is_setter: bool
+
+        type = 12
+        title = 'A word trap was sprung!'
+        color = Colors.warning
+        emoji = '\U0001faa4'
+
+        def describe(self, _: Bot) -> str:
+            if self.is_setter:
+                return (
+                    f'<@{self.user_id}> said your trap word **{self.word}** in **{self.guild_name}**! '
+                    f'You won {Emojis.coin} **{self.coins:,}** and got your stake back.'
+                )
+            return (
+                f'You said <@{self.user_id}>\'s trap word **{self.word}** in **{self.guild_name}** '
+                f'and lost {Emojis.coin} **{self.coins:,}**.'
+            )
+
+    class WordTrapEnded(NamedTuple):
+        user_id: int  # the other player
+        guild_name: str
+        word: str
+        coins: int
+        is_setter: bool
+        refund_reason: str | None = None
+
+        type = 13
+        title = 'A word trap has ended'
+        color = Colors.primary
+        emoji = '\U0001faa4'
+
+        def describe(self, _: Bot) -> str:
+            trap = (
+                f'Your word trap on <@{self.user_id}>' if self.is_setter else f'<@{self.user_id}>\'s word trap on you'
+            ) + f' in **{self.guild_name}** (**{self.word}**)'
+
+            if self.refund_reason is not None:
+                return f'{trap} was called off because {self.refund_reason}. Your stake was returned.'
+            if self.is_setter:
+                return f'{trap} was never sprung, so you lost your stake of {Emojis.coin} **{self.coins:,}**.'
+            return f'{trap} was never sprung! You won their stake of {Emojis.coin} **{self.coins:,}**.'
 
     @classmethod
     def from_record(cls, record: asyncpg.Record) -> _NotificationData:
@@ -1760,6 +1807,12 @@ class GuildPremiumType(IntEnum):
         return self.is_premium
 
 
+class WordTrapMode(StrEnum):
+    agreement = 'agreement'
+    surprise = 'surprise'
+    off = 'off'
+
+
 class UserRecord(BaseRecord):
     """Stores data about a user."""
 
@@ -2232,6 +2285,10 @@ class UserRecord(BaseRecord):
         return self.data['hide_tips']
 
     @property
+    def block_word_traps(self) -> bool:
+        return self.data['block_word_traps']
+
+    @property
     def max_equipped_pets(self) -> int:
         return self.data['max_equipped_pets']
 
@@ -2464,6 +2521,11 @@ class GuildRecord(BaseRecord):
     def prefixes(self) -> list[str]:
         """Returns the guild's prefixes."""
         return self.data['prefixes']
+
+    @property
+    def word_trap_mode(self) -> WordTrapMode:
+        """Returns whether (and how) word traps can be set in this guild."""
+        return WordTrapMode(self.data['word_trap_mode'])
 
     @property
     def premium_type(self) -> GuildPremiumType:

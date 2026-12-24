@@ -48,3 +48,9 @@ class Settings:
         name='Hide Tips',
         description='When enabled, you will no longer see occasional tips in the bot\'s messages.'
     )
+
+    block_word_traps = Setting(
+        key='block_word_traps',
+        name='Block Word Traps',
+        description='When enabled, no one can set a word trap on you, and traps you did not agree to stop working.',
+    )
