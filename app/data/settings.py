@@ -54,3 +54,9 @@ class Settings:
         name='Compact Digging',
         description='When enabled, less information will be shown in the dig command.'
     )
+
+    block_word_traps = Setting(
+        key='block_word_traps',
+        name='Block Word Traps',
+        description='When enabled, no one can set a word trap on you, and traps you did not agree to stop working.',
+    )

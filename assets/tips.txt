@@ -15,3 +15,4 @@ Complete your quests and advance your quest pass to unlock exclusive rewards! {{
 Use Coined in a server with at least 50 members for an extra EXP boost!
 Spin the wheel for a chance win free items and boosts! {{/spin-the-wheel}}
 Have pets? Remember to feed them regularly to keep their boosts active! {{/pets feed}}
+Bet that a friend will say a secret word by setting a word trap on them! {{/trap set}}
