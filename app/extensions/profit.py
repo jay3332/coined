@@ -1883,9 +1883,24 @@ class FishingButton(discord.ui.Button['FishingView']):
 
     async def callback(self, interaction: TypedInteraction) -> None:
         view = self.view  # Removing this item from the view would unset it
-        if view.is_finished():  # Prizes were already given
+        # Nothing is changed before this, so if it is too late to respond, the same button can just be clicked again
+        if not await view.acknowledge(interaction):
             return
 
+        if view.is_busy or view.is_finished():  # Clicked more than once, or prizes were already given
+            return
+
+        view.is_busy = True
+        try:
+            if self in view.children:
+                await self._identify(interaction)
+            else:  # The message still shows an old fish because it could not be updated
+                await view.show(interaction)
+        finally:
+            view.is_busy = False
+
+    async def _identify(self, interaction: TypedInteraction) -> None:
+        view = self.view
         if self.fish is not view.current:
             view.stop()
             for button in view.children:
@@ -1914,7 +1929,8 @@ class FishingButton(discord.ui.Button['FishingView']):
                 ),
             )
             await view.give_prizes()
-            return await interaction.response.edit_message(embeds=[view.make_embed(), embed], view=view)
+            await interaction.edit_original_response(embeds=[view.make_embed(), embed], view=view)
+            return
 
         await view.advance(interaction)
 
@@ -1949,6 +1965,7 @@ class FishingView(UserView):
         self.collected: defaultdict[Item, int] = defaultdict(int)
         self.count: int = 0
         self.embed_color: int = Colors.secondary
+        self.is_busy: bool = False  # whether a click is being processed
 
         inventory = record.inventory_manager
         assert inventory._task.done(), 'inventory_manager must be fetched'
@@ -1996,7 +2013,12 @@ class FishingView(UserView):
         weights = self.weights_with_bait if self.previously_used_bait else self.weights
 
         self.current: Item | None = random.choices(list(weights), weights=list(weights.values()))[0]
+
+        # Until the message is updated, the previous buttons can still be clicked. Without a view they'd never respond.
+        previous = [child for child in self.children if isinstance(child, FishingButton)]
         self.clear_items()
+        for button in previous:
+            button._update_view(self)
 
         if current := self.current:
             choices = random.sample(self.FISH, k=3)
@@ -2033,7 +2055,16 @@ class FishingView(UserView):
             )
         )
 
-    async def advance(self, interaction: TypedInteraction) -> Any:
+    @staticmethod
+    async def acknowledge(interaction: TypedInteraction) -> bool:
+        """Responds to a click before doing anything which could take long. Returns whether this was still possible."""
+        try:
+            await interaction.response.defer()
+        except discord.NotFound:
+            return False
+        return True
+
+    async def advance(self, interaction: TypedInteraction | Context) -> Any:
         if self.is_finished():
             return
 
@@ -2046,7 +2077,7 @@ class FishingView(UserView):
                 description=f'The {self.current.display_name} challenges you to a battle! Defeat it to catch it!',
                 embeds=[self.make_embed()],
             )
-            await interaction.response.edit_message(embeds=game.make_public_embeds(), view=game)
+            await self._edit(interaction, embeds=game.make_public_embeds(), view=game)
 
             self.timeout = None
             await game.wait()
@@ -2075,26 +2106,36 @@ class FishingView(UserView):
                 embed = discord.Embed(color=Colors.error, timestamp=interaction.created_at)
                 embed.add_field(name=f'You were defeated by the {self.current.display_name}!', value=text)
 
-                return await interaction.edit_original_response(
-                    embeds=[self.make_embed(), embed], view=await self._shortcuts(),
+                return await self._edit(
+                    interaction, embeds=[self.make_embed(), embed], view=await self._shortcuts(),
                 )
 
         if self.current:
             self.collected[self.current] += 1
 
         self.update()
-        caller = interaction.maybe_edit if isinstance(interaction, Context) else (
-            interaction.response.edit_message if not interaction.response.is_done() else interaction.edit_original_response
-        )
         if self.count > self.max_count:
             self.stop()
             self.embed_color = Colors.success
             await self.give_prizes()
-            return await caller(embed=self.make_embed(), view=await self._shortcuts())
+            return await self._edit(interaction, embeds=[self.make_embed()], view=await self._shortcuts())
 
         await self.remove_bait()
-        await caller(embeds=[self.make_embed(), self.prompt_embed()], view=self)
+        await self.show(interaction)
 
+    @staticmethod
+    async def _edit(interaction: TypedInteraction | Context, **kwargs: Any) -> None:
+        if isinstance(interaction, Context):
+            await interaction.maybe_edit(**kwargs)
+        else:
+            await interaction.edit_original_response(**kwargs)
+
+    async def show(self, interaction: TypedInteraction | Context) -> None:
+        """Updates the message to what was caught most recently."""
+        if self.is_finished():
+            return
+
+        await self._edit(interaction, embeds=[self.make_embed(), self.prompt_embed()], view=self)
         if not self.current:
             await asyncio.sleep(1.2)
             await self.advance(interaction)
@@ -2177,7 +2218,7 @@ class FishingView(UserView):
 
     @discord.ui.button(label='Quit Fishing', style=discord.ButtonStyle.danger)
     async def quit_fishing(self, interaction: TypedInteraction, _button: discord.ui.Button) -> None:
-        if self.is_finished():  # Prizes were already given
+        if not await self.acknowledge(interaction) or self.is_finished():  # Prizes were already given
             return
 
         self.stop()
@@ -2188,15 +2229,15 @@ class FishingView(UserView):
             description=f'You ended your fishing session. Fish again by running {self.fish_mention}!',
         )
         await self.give_prizes()
-        await interaction.response.edit_message(embeds=[self.make_embed(), embed], view=await self._shortcuts())
+        await interaction.edit_original_response(embeds=[self.make_embed(), embed], view=await self._shortcuts())
 
     async def on_timeout(self) -> None:
+        await self.give_prizes()
         embed = discord.Embed(
             color=Colors.error, timestamp=self.ctx.now,
             description=f'You ran out of time! You can fish again by running {self.fish_mention}.',
         )
-        embed.set_author(name=f'{self.ctx.author.name}\'s Fishing Session', icon_url=self.ctx.author.display_avatar)
-        await self.ctx.maybe_edit(embed=embed, view=await self._shortcuts())
+        await self.ctx.maybe_edit(embeds=[self.make_embed(), embed], view=await self._shortcuts())
 
 
 class DivingView(UserView):
