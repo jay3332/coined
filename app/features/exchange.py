@@ -81,25 +81,35 @@ class ExchangeView(UserLayoutView):
                 if buying else 'You do not have any orbs to sell.'
             )
 
-    async def exchange(self, interaction: TypedInteraction, raw_amount: str, *, buying: bool) -> None:
+    def parse_amount(self, raw_amount: str, *, buying: bool) -> int:
         self.ensure_possible(buying=buying)
         maximum = self.maximum(buying=buying)
         verb = 'buy' if buying else 'sell'
         try:
-            amount = get_amount(maximum, 1, maximum, raw_amount)
+            return get_amount(maximum, 1, maximum, raw_amount)
         except NotEnough:
             raise BadArgument(f'You can only {verb} up to {Emojis.orb} **{maximum:,}** right now.')
         except (NotAnInteger, PastMinimum, ZeroQuantity, ZeroDivisionError):
             raise BadArgument(f'The amount of orbs to {verb} must be a positive number.')
 
-        coins = await self.record.exchange_orbs(**{'bought' if buying else 'sold': amount})
+    def describe(self, amount: int, *, buying: bool) -> str:
+        price = self.record.ORB_BUY_PRICE if buying else self.record.ORB_SELL_PRICE
+        return f'{Emojis.orb} **{amount:,}** for {Emojis.coin} **{amount * price:,}**'
+
+    async def complete(self, amount: int, *, buying: bool) -> str:
+        """Exchanges the given amount of orbs. Returns a message which describes what happened."""
+        await self.record.exchange_orbs(**{'bought' if buying else 'sold': amount})
+        return f'You {"bought" if buying else "sold"} {self.describe(amount, buying=buying)}.'
+
+    async def exchange(self, interaction: TypedInteraction, raw_amount: str, *, buying: bool) -> None:
+        message = await self.complete(self.parse_amount(raw_amount, buying=buying), buying=buying)
+        if interaction.message is None:  # The modal was opened by a slash command
+            await interaction.response.send_message(message)
+            return
+
         self.update()
         await interaction.response.edit_message(view=self)
-
-        orbs, coins = f'{Emojis.orb} **{amount:,}**', f'{Emojis.coin} **{abs(coins):,}**'
-        await interaction.followup.send(
-            f'You bought {orbs} for {coins}.' if buying else f'You sold {orbs} for {coins}.', ephemeral=True,
-        )
+        await interaction.followup.send(message, ephemeral=True)
 
     def update(self) -> None:
         record = self.record

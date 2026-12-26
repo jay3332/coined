@@ -105,6 +105,16 @@ async def RarityConverter(_, value: str) -> ItemRarity:
 
 
 @converter
+async def ExchangeAction(_, value: str) -> str:
+    match value.lower():
+        case 'buy' | 'b' | 'purchase':
+            return 'buy'
+        case 'sell' | 's':
+            return 'sell'
+    raise commands.BadArgument('You can either `buy` or `sell` orbs, for example `exchange buy 25`.')
+
+
+@converter
 async def ItemTypeConverter(_, value: str) -> ItemType:
     if result := query_collection(ItemType, ItemType, value, get_key=lambda v: v.name):
         return result
@@ -733,13 +743,54 @@ class Transactions(Cog):
 
         return embed, view, REPLY
 
-    @command(aliases={'ex', 'orbexchange'}, hybrid=True)
+    @command(aliases={'ex', 'orbexchange'}, hybrid=True, with_app_command=False)
     @simple_cooldown(1, 5)
-    async def exchange(self, ctx: Context) -> CommandResponse:
-        """Buy orbs with your coins, or sell them for coins. There is a daily limit for both."""
-        from app.features.exchange import ExchangeView
+    async def exchange(
+        self, ctx: Context, action: ExchangeAction = None, *, amount: str = None,
+    ) -> CommandResponse:
+        """Buy orbs with your coins, or sell them for coins. There is a daily limit for both.
 
-        return ExchangeView(ctx, await ctx.db.get_user_record(ctx.author.id)), REPLY
+        Arguments:
+        - `action`: Either `buy` or `sell`. Leave blank to view the exchange.
+        - `amount`: How many orbs to buy or sell, for example `25`, `half`, or `max`.
+        """
+        from app.features.exchange import ExchangeModal, ExchangeView
+
+        view = ExchangeView(ctx, await ctx.db.get_user_record(ctx.author.id))
+        if action is None:
+            if amount is not None:
+                return 'Please also choose whether you want to buy or sell orbs.', BAD_ARGUMENT
+            return view, REPLY
+
+        buying = action == 'buy'
+        if amount is None:
+            if ctx.interaction is None:  # Modals can only be opened from interactions
+                return view, REPLY
+            view.ensure_possible(buying=buying)
+            await ctx.interaction.response.send_modal(ExchangeModal(view, buying=buying))
+            return
+
+        quantity = view.parse_amount(amount, buying=buying)
+        if not await ctx.confirm(
+            f'Are you sure you want to {action} {view.describe(quantity, buying=buying)}?',
+            reference=ctx.message,
+            delete_after=True,
+        ):
+            return 'Transaction cancelled.', BAD_ARGUMENT
+
+        return await view.complete(quantity, buying=buying), REPLY
+
+    @exchange.define_app_command()
+    @app_commands.describe(
+        action='Whether to buy or sell orbs. Leave blank to view the exchange.',
+        amount='How many orbs to buy or sell, for example "25", "half", or "max".',
+    )
+    @app_commands.choices(action=[
+        app_commands.Choice(name='Buy', value='buy'),
+        app_commands.Choice(name='Sell', value='sell'),
+    ])
+    async def exchange_app_command(self, ctx: HybridContext, action: str = None, amount: str = None) -> None:
+        await ctx.invoke(ctx.command, action=action, amount=amount)  # type: ignore
 
     @command(aliases={"store", "market", "sh", "iteminfo", "ii", "item"}, hybrid=True)
     @app_commands.describe(item='The item to view specific information on.')
