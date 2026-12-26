@@ -2710,7 +2710,7 @@ class UserRecord(BaseRecord):
     ALCOHOL_ACTIVE_DURATION = datetime.timedelta(hours=2)
     LEVELING_CURVE = CubicCurve.default()
 
-    ORB_BUY_PRICE = 3_500  # coins per orb
+    ORB_BUY_PRICE = 5_000  # coins per orb
     ORB_SELL_PRICE = 2_000
 
     def __init__(self, user_id: int, *, db: Database) -> None:
