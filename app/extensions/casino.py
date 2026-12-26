@@ -17,7 +17,7 @@ from app.core import (
     BAD_ARGUMENT, Cog, Context, EDIT, HybridContext, REPLY, command, lock_transactions, simple_cooldown,
     user_max_concurrency,
 )
-from app.core.flags import Flags, flag
+from app.core.flags import Flags, flag, store_true
 from app.core.helpers import process_message
 from app.data.items import Items
 from app.data.quests import QuestTemplates
@@ -818,6 +818,10 @@ class PokerFlags(Flags):
     big_blind: int = flag(short='b', aliases=('bb', 'big-blind'), converter=CasinoBet(10, 10000))
 
 
+class CrashFlags(Flags):
+    solo = store_true(short='s')
+
+
 async def _handle_quests(ctx: Context, record: UserRecord, *, bet: int, profit: int = 0, connection=None) -> None:
     quests = await record.quest_manager.wait()
 
@@ -1152,23 +1156,29 @@ class Casino(Cog):
         flags: Any = DottedDict(small_blind=small_blind, big_blind=big_blind)
         await ctx.invoke(ctx.command, buy_in=buy_in, flags=flags)
 
-    @command(aliases={'cr', 'rocket'}, hybrid=True)
-    @app_commands.describe(
-        bet='The amount of coins to bet. Must be between 200 and 500,000. Use "max" to bet as many coins as possible.',
-        auto='Automatically cash out at this multiplier, such as "2x". Must be between 1.01x and 100x.',
-    )
+    @command(aliases={'cr', 'rocket'}, hybrid=True, with_app_command=False)
     @simple_cooldown(1, 25)
     @max_concurrency(1, BucketType.channel)
-    async def crash(self, ctx: Context, bet: CasinoBet(), auto: CashOutMultiplier = None) -> None:
-        """Watch the multiplier rise and cash out before it crashes! Anyone in the channel can join."""
+    async def crash(
+        self, ctx: Context, bet: CasinoBet(), *, auto: CashOutMultiplier = None, flags: CrashFlags,
+    ) -> None:
+        """Watch the multiplier rise and cash out before it crashes! Anyone in the channel can join.
+
+        Arguments:
+        - `bet`: The amount of coins to bet. Must be between 200 and 500,000.
+        - `auto`: Automatically cash out at this multiplier, such as `2x`. Leave blank to only cash out yourself.
+
+        Flags:
+        - `--solo`: Start immediately instead of waiting for others to join.
+        """
         from app.features.crash import CrashView
 
         record = await ctx.db.get_user_record(ctx.author.id)
         open_bet = await record.place_bet(bet)
 
-        game = CrashView(ctx, record, bet=open_bet, auto=auto)
+        game = CrashView(ctx, record, bet=open_bet, auto=auto, solo=flags.solo)
         try:
-            game.message = await process_message(ctx, (game.build_embed(), game, REPLY))
+            game.message = await process_message(ctx, (game.build_embed(1.0 if flags.solo else None), game, REPLY))
             if game.message is None:  # responses to interactions don't return the message
                 game.message = await ctx.interaction.original_response()
         except BaseException:
@@ -1177,6 +1187,17 @@ class Casino(Cog):
             await open_bet.settle(bet)
             raise
         await game.run()
+
+    @crash.define_app_command()
+    @app_commands.describe(
+        bet='The amount of coins to bet. Must be between 200 and 500,000. Use "max" to bet as many coins as possible.',
+        auto='Automatically cash out at this multiplier, such as "2x". Must be between 1.01x and 100x.',
+        solo='Whether to start immediately instead of waiting for others to join. Defaults to False.',
+    )
+    async def crash_app_command(self, ctx: HybridContext, bet: str, auto: str = None, solo: bool = False) -> None:
+        bet = await CasinoBet()().convert(ctx, bet)
+        auto = CashOutMultiplier.parse(auto) if auto else None
+        await ctx.invoke(ctx.command, bet=bet, auto=auto, flags=DottedDict(solo=solo))  # type: ignore
 
 
 setup = Casino.simple_setup

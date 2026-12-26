@@ -148,6 +148,7 @@ class ConsumeUntilFlag(Converter[T]):
 
         if ctx.command.custom_flags.is_flag_starter(argument):
             if self.default is not MISSING:
+                ctx.view.undo()  # The flags still have to be parsed
                 return self.default
 
             raise MissingRequiredArgument(ctx.current_parameter)

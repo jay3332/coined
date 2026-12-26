@@ -87,7 +87,9 @@ class JoinCrashModal(discord.ui.Modal, title='Join Crash'):
 class CrashView(UserView):
     """A round of Crash. The view belongs to the host, but anyone may join it."""
 
-    def __init__(self, ctx: Context, record: UserRecord, *, bet: OpenBet, auto: float | None = None) -> None:
+    def __init__(
+        self, ctx: Context, record: UserRecord, *, bet: OpenBet, auto: float | None = None, solo: bool = False,
+    ) -> None:
         super().__init__(ctx.author, timeout=None)  # the round always ends by itself
         self.ctx: Context = ctx
         self.host: discord.abc.User = ctx.author
@@ -104,14 +106,25 @@ class CrashView(UserView):
         self.settled_event: asyncio.Event = asyncio.Event()  # set once everyone has cashed out
         self.lobby_ends_at: datetime = discord.utils.utcnow() + timedelta(seconds=LOBBY_SECONDS)
 
-        self.remove_item(self.cash_out_button)
+        self.solo: bool = solo
+        if solo:  # There is no lobby, and nobody can join
+            self.start_event.set()
+            self._show_cash_out_button()
+        else:
+            self.remove_item(self.cash_out_button)
 
     async def interaction_check(self, interaction: TypedInteraction) -> bool:
         return True
 
     @property
     def elapsed(self) -> float:
+        if self.started_at is None:  # Solo rounds can be cashed out of right after their message was sent
+            return 0.0
         return asyncio.get_running_loop().time() - self.started_at
+
+    def _show_cash_out_button(self) -> None:
+        self.clear_items()
+        self.add_item(self.cash_out_button)
 
     @property
     def crashed(self) -> bool:
@@ -244,8 +257,7 @@ class CrashView(UserView):
         except asyncio.TimeoutError:
             self.start_event.set()
 
-        self.clear_items()
-        self.add_item(self.cash_out_button)
+        self._show_cash_out_button()
         self.started_at = asyncio.get_running_loop().time()
 
         while not self.crashed and not self.settled_event.is_set():
